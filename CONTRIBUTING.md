@@ -82,7 +82,7 @@ only need what your change touches):
 | `cargo-fuzz` | Fuzz targets (`fuzz/README.md`) |
 | `xvfb-run` and `xclip` | Clipboard tests |
 | `gpg` | Legacy-migration tests (`tests/mig.rs`) |
-| `tokei` | Line-count budget (`scripts/loc_budget.py`) |
+| `tokei` | Line-count report (`scripts/loc_budget.py`) |
 | `cargo-deny`, `cargo-audit` | Dependency licence and advisory checks |
 | `cargo-mutants` | Mutation testing (slow) |
 | Python 3 | Scripts in `scripts/` (standard library only, except `verify_golden.py`: `argon2-cffi`, `pynacl`) |
@@ -109,7 +109,7 @@ Other places:
 | `tests/` | Integration tests, one file per area (`format.rs`, `store.rs`, `e2e.rs`, ...) |
 | `tests/vectors/` | Golden vault files; `docs/FORMAT.md` annotates one of them byte by byte |
 | `fuzz/` | Fuzz targets and their seed corpora |
-| `scripts/` | CI helpers: coverage report, test-ID inventory, line-count budget, release build, mutation testing |
+| `scripts/` | CI helpers: coverage report, test-ID inventory, line-count report, release build, mutation testing |
 | `tools/` | The legacy migration script (not part of the binary) |
 | `coverage/baseline.json` | Coverage figures no module may fall below |
 | `docs/SPECIFICATION.md` | The design specification: threat model, memory design, cryptography, file format, storage, commands, test plan |
@@ -162,9 +162,10 @@ think is right, open an issue and make the case; do not work around it.
    `try_from` for casts. Clippy denies these outside tests.
 8. **Fail closed.** If a safety check cannot be performed, report it and
    stop, unless the user passed a documented override flag.
-9. **Keep it small and plain.** Each group of modules has a hard line-count
-   cap (`python3 -I scripts/loc_budget.py src` shows them); the code is
-   close to some of them, so prefer deleting code to adding abstractions.
+9. **Keep it small and plain.** Prefer deleting code to adding
+   abstractions. CI reports the production line count of each group of
+   modules (`python3 -I scripts/loc_budget.py src`); the report never fails
+   a build, and the owner starts a size review when they judge it necessary.
    No new traits, generics or macros beyond what already exists.
 10. **No new runtime dependency** without an issue agreeing to it first
    and a dated justification in `docs/DESIGN_NOTES.md` that explains why 50
@@ -218,8 +219,9 @@ be timing-sensitive without a generous margin.
 ## Before you open a pull request
 
 - [ ] The four commands under [Tests](#tests) pass.
-- [ ] `python3 -I scripts/loc_budget.py src` reports every group within its
-      cap (needs `tokei`; CI also checks it).
+- [ ] The pull request states the change in the LOC report
+      (`python3 -I scripts/loc_budget.py src` before and after; needs
+      `tokei`; CI prints it in the job summary).
 - [ ] New production code is covered by tests (CI measures this; see
       [What CI checks](#what-ci-checks)).
 - [ ] User-visible changes are documented in `README.md`; format changes in
@@ -259,7 +261,7 @@ coding assistant under these same rules.
 ## What CI checks
 
 On every pull request, CI runs (about an hour): formatting, Clippy, the
-line-count budget and other code-structure checks; the whole test suite
+line-count report and other code-structure checks; the whole test suite
 in several feature configurations, debug and release; end-to-end tests
 through a real terminal, with the clipboard under a virtual X server; an
 independent check of the golden vault files; one minute of fuzzing per

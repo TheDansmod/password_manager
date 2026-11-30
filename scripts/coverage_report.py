@@ -49,7 +49,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)  # `python3 -I` does not add it
 import prodcode  # noqa: E402
 import test_ids  # noqa: E402
-from loc_budget import GROUPS  # noqa: E402  (Section 3 groups, one source)
+from loc_budget import GROUPS  # noqa: E402  (the LOC report groups, one source)
 
 GATED = ["format.rs", "crypto.rs", "gen.rs", "store.rs", "vault.rs"]
 LINE_MIN_GATED = 95.0
@@ -404,7 +404,7 @@ def report(args):
     for f in src.files:
         total = add(total, per_file[f])
 
-    # 1. Tables per Section 3 group, then per file.
+    # 1. Tables per LOC report group, then per file.
     out.append("## Coverage (spec 14.13)\n")
     out.append(f"Runs merged: {', '.join(runs.names)}.")
     out.append("Branches: " + (", ".join(branch_runs.names) if branch_runs.names
@@ -413,7 +413,7 @@ def report(args):
                "vs baseline (lines / regions / branches) | Result |")
     out.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
     new_base = {"modules": {}}
-    for gname, gfiles, _, _ in GROUPS:
+    for gname, gfiles in GROUPS:
         g = zero
         for f in gfiles:
             g = add(g, per_file[f])

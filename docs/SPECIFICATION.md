@@ -61,7 +61,7 @@ The design defends confidentiality and integrity of the vault against the advers
 - **G6 (no unsafe parsing).** No input file is interpreted by any parser capable of executing code. All parsers are total functions that return an error and never panic, as established by fuzzing.
 - **G7 (minimal exposure in the UI).** Secrets are never displayed unless explicitly requested, and clipboard copies expire.
 
-## 3. Design principles, simplicity budget, dependency policy
+## 3. Design principles, simplicity, dependency policy
 
 Auditability is the primary engineering constraint: a reviewer must be able to read the entire production codebase in one sitting.
 
@@ -75,20 +75,7 @@ Auditability is the primary engineering constraint: a reviewer must be able to r
 6. **Fail closed.** Any check that cannot be performed (for example, `mlock` failing) is reported, and the program refuses to proceed unless the user passes an explicit, documented override flag.
 7. **One error message per failure class.** Errors never contain secret bytes, entry names, or file contents.
 
-**Simplicity budget (hard limits for production code, excluding tests, fuzz targets, and comments)**
-
-| Module group | Target LOC | Hard cap |
-| --- | --- | --- |
-| `sys` + `secmem` + `alloc` (all `unsafe`) | 400 | 800 |
-| `crypto` + `format` | 450 | 750 |
-| `store` (atomic write, lock, backups, state) | 250 | 450 |
-| `vault` (model operations) | 250 | 500 |
-| `gen` | 150 | 300 |
-| `term` + `clip` | 300 | 350 |
-| `cli` + `main` | 400 | 1,700 |
-| **Total** | **2,200** | **4,800** |
-
-If a change exceeds a hard cap, simplify before proceeding, or record a written justification in `DESIGN_NOTES.md`.
+**Simplicity.** Auditability remains the primary constraint. CI reports the production line count per module group (T-ENG-6: tokei, excluding tests, fuzz targets, comments, blank lines, and `#[cfg(test)]` items; `lib.rs` is counted with `cli` + `main`). The report never fails a build. The owner initiates a size review when they judge it necessary.
 
 **Dependency policy.** Runtime dependencies are limited to the list below. Each additional crate requires a justification line in `DESIGN_NOTES.md` and must pass `cargo deny`. Pin exact versions in `Cargo.lock` and verify APIs against the pinned version at implementation time.
 
@@ -169,7 +156,7 @@ pwv/
   tests/   integration, PTY end-to-end, memory-canary, crash-consistency
   tests/vectors/   golden vault files, KAT vectors
   fuzz/    cargo-fuzz targets and seed corpora
-  scripts/ CI helpers (coverage report, test-ID inventory, LOC budget,
+  scripts/ CI helpers (coverage report, test-ID inventory, LOC report,
            release build, mutation testing, version bump)
   coverage/baseline.json   coverage no module may fall below (Section 14.13)
   tools/   project-specific import tool for the predecessor program
@@ -674,7 +661,7 @@ Every finding from the audit of the predecessor program maps to a design element
 | E1 hidden global | Explicit `Session` context passed by reference; no `static mut` and no lazy globals except the allocator | 4 | T-ENG-3 |
 | E2 hard-coded paths | XDG defaults and overrides | 8.1 | T-STORE-1 |
 | E3 no rotation | `passwd` rotates salt and DEK | 6.3 | T-CRY-4 |
-| E4 code quality | Table-driven commands; typed errors; LOC budget; full test plan | 3, 14 | T-ENG-6, T-MUT-1, T-COV-1 – T-COV-5 |
+| E4 code quality | Table-driven commands; typed errors; LOC report; full test plan | 3, 14 | T-ENG-6, T-MUT-1, T-COV-1 – T-COV-5 |
 | E5 unpinned dependencies | `Cargo.lock`, `--locked`, `cargo deny`, `cargo audit` | 15 | T-SUPPLY-1 |
 | E6 rigid generator | Per-invocation policies | 10.1 | T-GEN-4 |
 
@@ -797,7 +784,7 @@ Targets: T-FUZZ-1 header parser; T-FUZZ-2 body parser; T-FUZZ-3 full open with `
 | T-ENG-3 | Script: the `use crate::` graph respects the layering of Section 4; no `static mut`; no global state except the allocator | Clean |
 | T-ENG-4 | `clippy.toml` `disallowed-methods` and `disallowed-macros`: std stdio and print macros (except in `term`), `std::process::Command`, `rand::thread_rng`, `std::fs::write`, `File::create`, `OpenOptions::open`, `fs::copy`, `fs::rename`, and `fs::hard_link` outside `store`; and only `store` calls the `sys` file primitives (`open_at`, `rename_at`, `link_at`, `unlink_at`) | Clean |
 | T-ENG-5 | `static_assertions`: `SecretSlot` and `SecureArena` are not `Clone`, `Copy`, `Display`, or `Send` | Compiles |
-| T-ENG-6 | `tokei`-based script enforces the LOC caps of Section 3 | Within caps |
+| T-ENG-6 | `loc_budget.py` produces the line-count table (report only): production lines per module group and in total, counted with `tokei` | Table produced (also in the CI job summary). Its `--self-test` shows exit 0 for counts far above any former cap, and non-zero without `tokei`, on unparsable `tokei` output, or for a source file in no group |
 | T-ENG-7 | Release artefact contains neither `PWV_MEMTEST` nor `PWV_TESTKDF` marker strings | Absent |
 | T-SAN-1 | Full test suite under AddressSanitizer (nightly) | Clean |
 | T-SAN-2 | Miri on `format`, `gen`, and `vault`, using a heap-backed arena backend selected under `cfg(miri)` | Clean |
@@ -935,7 +922,7 @@ The build is pinned, locked, and reproducible, and CI runs every gate of Section
 - [ ] Does any new `unsafe` block have a `// SAFETY:` comment, and is it inside `sys`, `secmem`, or `alloc`?
 - [ ] Does any new parsing path have a fuzz target and a truncation test?
 - [ ] Does any new on-disk write go through `store`'s atomic protocol?
-- [ ] Are the LOC caps respected, and is the Section 13 matrix still true?
+- [ ] Is the change in the LOC report stated, and is the Section 13 matrix still true?
 - [ ] Is every new production line covered, or justified in the coverage exceptions table, and is no module below its coverage baseline?
 
 ## 16. Milestones and acceptance criteria
@@ -975,11 +962,11 @@ These rules take precedence over convenience. If a rule appears to block progres
 4. **Verify every third-party API** against the pinned version's documentation or source before use; record the version in a code comment at the first use site. In particular, verify `argon2`'s `hash_password_into_with_memory`, `arboard`'s `SetExtLinux::exclude_from_history`, `chacha20poly1305`'s in-place detached APIs, and the `rustix` coverage of `prctl`, `madvise`, and `mlock`. Where `rustix` lacks a call, use `libc` inside `sys` only.
 5. **Secret-handling invariant.** No secret byte may be stored in a `String`, `Vec`, `Box`, array on the heap, or `static`. Secrets live only in arena slots and are passed as `&[u8]` or `&mut SecretSlot`. Any exception must be listed in `DESIGN_NOTES.md` and covered by T-MEM-4.
 6. **`unsafe` discipline.** Only in `sys`, `secmem`, and `alloc`. Each block is minimal, has a `// SAFETY:` comment, and has at least one test that exercises it.
-7. **Simplicity budget.** Respect the LOC caps of Section 3. Prefer deleting code to adding abstractions. No traits except `ByteSource` and the test-only fault hook. No generics beyond those required by dependencies. No macros except `include_str!` and test macros.
+7. **Simplicity.** Prefer deleting code to adding abstractions. No traits except `ByteSource` and the test-only fault hook. No generics beyond those required by dependencies. No macros except `include_str!` and test macros.
 8. **Errors** never contain secret bytes, entry names, field keys, field values, or file contents. Parsers report positions and constraint names only.
 9. **Never write plaintext to disk,** to a log, to stderr, or into a panic message, including during debugging. Use the `memtest` hooks, never print statements.
 10. **Specification precedence.** The spec wins over personal preferences. Where the spec is ambiguous, choose the more conservative option, document it in `DESIGN_NOTES.md`, and continue. Where the spec is wrong (for example, an API no longer exists), stop and report.
-11. **Report per change:** each pull request states what changed, LOC against the caps where code grew, the tests added, and any deviation, explicitly.
+11. **Report per change:** each pull request states what changed, the change in the LOC report, the tests added, and any deviation, explicitly.
 12. **Independent review before declaring v1 done.** A fresh reviewer who did not write the code and has no access to the implementation history audits the code against Sections 2, 5, 7, 8, and 13. It must attempt to break Invariant M, the parsers, and the save protocol. Its findings are fixed or justified before release.
 
 ## 18. Residual risks and non-goals

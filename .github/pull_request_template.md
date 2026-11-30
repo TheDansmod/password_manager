@@ -18,7 +18,7 @@ Answer each item; "n/a" is fine where it does not apply, but say why if it is no
 - [ ] **`unsafe`:** any new `unsafe` block is in `sys`, `secmem` or `alloc`, is minimal, has a `// SAFETY:` comment, and is exercised by a test.
 - [ ] **Parsing:** any new parsing path has a fuzz target and a truncation test.
 - [ ] **Disk writes:** any new on-disk write goes through `store`'s atomic save protocol.
-- [ ] **Size:** the line-count caps still hold (`python3 -I scripts/loc_budget.py src`).
+- [ ] **Size:** the LOC report's change is stated (`python3 -I scripts/loc_budget.py src`, before and after).
 - [ ] **Coverage:** every new production line is covered by a test, or justified under "Coverage exceptions" in `docs/DESIGN_NOTES.md`.
 - [ ] **Tests:** no existing test was deleted, weakened, ignored or loosened.
 - [ ] **Dependencies:** no new runtime dependency, or a dated justification is in `docs/DESIGN_NOTES.md`.

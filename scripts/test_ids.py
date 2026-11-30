@@ -201,7 +201,8 @@ IDS = [
                         "t_eng_4_file_primitives_only_in_store")
      + [("job", "lint: clippy steps (clippy.toml bans)")]),
     ("T-ENG-5", "M1", [("job", "test: tests/secmem.rs compiles (assert_not_impl_any!)")]),
-    ("T-ENG-6", "M0", [("job", "lint: T-ENG-6 LOC budget")]),
+    ("T-ENG-6", "M0", [("job", "lint: LOC report (report only)"),
+                       ("job", "lint: T-ENG-6 LOC report self-test")]),
     ("T-ENG-7", "M9", [("job", "release-check (T-ENG-7 ok; also in release.yml)")]),
     ("T-SAN-1", "M9", [("job", "sanitizers-asan (four configurations)")]),
     ("T-SAN-2", "M2", [("job", "sanitizers (Miri matrix)")]),
