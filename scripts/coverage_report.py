@@ -27,7 +27,7 @@ spans, and test names.
 
 Usage:
   coverage_report.py --runs DIR [--branch-runs DIR] [--baseline FILE]
-      [--notes docs/DESIGN_NOTES.md] [--logs FILE...] [--jobs needs.json]
+      [--exceptions docs/EXCEPTIONS.md] [--logs FILE...] [--jobs needs.json]
       [--summary OUT.md] [--merged-lcov OUT] [--new-baseline OUT.json]
       [--badges DIR] [--mutants FILE]
   coverage_report.py --self-test
@@ -223,17 +223,18 @@ def pct(fig):
 EXC_ROW = re.compile(r"^\|\s*`?src/(\w+\.rs):(\d+)(?:-(\d+))?`?\s*\|\s*(line|function)\s*\|")
 
 
-def exceptions(notes_path):
-    """{(file, kind): set(lines)} from DESIGN_NOTES' "Coverage exceptions"
-    tables: rows `| src/x.rs:N[-M] | line|function | date | reason |`."""
+def exceptions(path):
+    """{(file, kind): set(lines)} from the "Coverage exceptions" tables of
+    `path` (docs/EXCEPTIONS.md): rows
+    `| src/x.rs:N[-M] | line|function | date | reason |`."""
     out = {}
-    if not notes_path:
+    if not path:
         return out
-    if not os.path.isfile(notes_path):
+    if not os.path.isfile(path):
         # A cited document that is missing is an error, not "no exceptions"
         # (review finding R-01).
-        sys.exit(f"--notes {notes_path}: no such file")
-    with open(notes_path, encoding="utf-8") as f:
+        sys.exit(f"--exceptions {path}: no such file")
+    with open(path, encoding="utf-8") as f:
         text = f.read()
     for m in re.finditer(r"^#+ .*Coverage exceptions.*$", text, re.M):
         for row in text[m.end():].split("\n"):
@@ -388,7 +389,7 @@ def report(args):
     if not runs.names:
         print("no coverage runs found")
         return 1
-    notes = exceptions(args.get("notes"))
+    notes = exceptions(args.get("exceptions"))
     baseline = None
     if args.get("baseline") and os.path.isfile(args["baseline"]):
         with open(args["baseline"], encoding="utf-8") as f:
@@ -490,7 +491,7 @@ def report(args):
 
     # 3. Uncovered lines and functions in the gated modules.
     out.append("### Uncovered production lines and functions in the gated modules\n")
-    out.append("| Location | Kind | Code | Justified (DESIGN_NOTES, Coverage exceptions) |")
+    out.append("| Location | Kind | Code | Justified (docs/EXCEPTIONS.md, Coverage exceptions) |")
     out.append("| --- | --- | --- | --- |")
     unjustified = 0
     for f in GATED:
@@ -518,8 +519,8 @@ def report(args):
         with open(args["jobs"], encoding="utf-8") as f:
             jobs = {k: v.get("result") for k, v in json.load(f).items()}
     # T-COV-1 .. T-COV-5 come from this report's own gates, one ID at a
-    # time: a failure of one gate must not mark the others failed (M9 CI
-    # round 3 showed T-COV-5 "fail" on a push, where it is not measured).
+    # time: a failure of one gate must not mark the others failed (T-COV-5
+    # is "not run" on a push, where branches are not measured).
     jobs["coverage-report"] = "success"
     mut_note = None
     if args.get("mutants"):
@@ -605,8 +606,21 @@ def self_test():
             f.write(notes)
         e = exceptions(p)
     assert e == {("a.rs", "line"): {7}, ("a.rs", "function"): {9, 10, 11}}, e
+    # The committed table parses: one heading, and every row of it is read.
+    path = os.path.join(ROOT, "docs", "EXCEPTIONS.md")
+    with open(path, encoding="utf-8") as f:
+        doc = f.read()
+    assert doc.split("\n").count("## Coverage exceptions") == 1, path
+    sec = doc[doc.index("## Coverage exceptions"):].split("\n")[1:]
+    rows = [r for r in (x.strip() for x in sec[:next(
+        (i for i, x in enumerate(sec) if x.startswith("#")), len(sec))])
+        if r.startswith("| `src/")]
+    assert all(EXC_ROW.match(r) for r in rows), rows
+    assert sum(len(v) for v in exceptions(path).values()) >= len(rows), path
     assert badge("coverage", "97.1%", "#4c1").startswith("<svg")
-    # T-COV-3 spans (shapes from M9 CI round 2, sys.rs:379 and :423).
+    # T-COV-3 spans: a block followed on its line by code that is not part
+    # of it (`.map_err(..)?`), braces inside literals and comments, and a
+    # block over several lines.
     text = ["    fn f() {",
             "            unsafe { m(ptr, len, advice) }.map_err(|_| E::Advise)?;",
             "        unsafe { s(\"}\", '{', x) } // }",
@@ -667,7 +681,7 @@ def main(argv):
         return 0
     args, key = {"logs": []}, None
     flags = {"--runs": "runs", "--branch-runs": "branch_runs", "--baseline": "baseline",
-             "--notes": "notes", "--logs": "logs", "--jobs": "jobs", "--summary": "summary",
+             "--exceptions": "exceptions", "--logs": "logs", "--jobs": "jobs", "--summary": "summary",
              "--merged-lcov": "merged_lcov", "--new-baseline": "new_baseline",
              "--badges": "badges", "--mutants": "mutants"}
     for a in argv:

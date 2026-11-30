@@ -3,7 +3,8 @@
 //! --from-stdin`, on a PTY.
 //!
 //! The legacy vault is JSON encrypted by GnuPG (owner decision
-//! 2026-11-16, `DESIGN_NOTES`); the script lets `gpg` decrypt it. Every test
+//! 2026-11-16; see `tools/migrate_legacy.py`'s docstring); the script lets
+//! `gpg` decrypt it. Every test
 //! runs with a **stand-in** `gpg` first on `PATH`: a small program that
 //! checks the exact arguments the script passes, asks for the passphrase
 //! on `/dev/tty` like `gpg` in loopback mode, and really decrypts a test

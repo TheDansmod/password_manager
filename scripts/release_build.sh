@@ -19,8 +19,8 @@
 #
 # Each build uses its own clean target directory under the work directory.
 # PWV_REPRO_TARGET=<dir> instead uses <dir> for both builds, removing its
-# `release` profile output before each one (the sandbox may not create new
-# target directories; DESIGN_NOTES, M9).
+# `release` profile output before each one (for build sandboxes that may
+# not create new target directories).
 set -eu
 
 out=${1:?usage: release_build.sh OUTDIR}

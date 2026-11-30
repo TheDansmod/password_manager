@@ -1,6 +1,6 @@
 #!/bin/sh
 # T-MUT-1 (spec 14.11) for one module and one shard; the weekly workflow
-# mutants.yml runs it per (module, shard). Owner decision 6 (2026-11-16):
+# mutants.yml runs it per (module, shard), in three passes:
 #
 #   1. Fast pass: this shard's mutants of src/MODULE.rs against that
 #      module's own tests (lib unit tests plus its tests/*.rs; T-STORE-3 and
@@ -13,7 +13,7 @@
 #
 # A weaker first pass can only add survivors, which the full suite then
 # judges, so nothing is skipped. What survives pass 3 is written to
-# OUT/survivors.txt; each must be justified in docs/DESIGN_NOTES.md
+# OUT/survivors.txt; each must be justified in docs/EXCEPTIONS.md
 # (scripts/mutants_check.py). Timeouts in pass 3 count as caught: the
 # mutant made the suite hang, which a run notices.
 #

@@ -22,7 +22,7 @@ a pull request, a test, a log, or a commit. Use throwaway values.
 - [Before you open a pull request](#before-you-open-a-pull-request)
 - [Pull requests and review](#pull-requests-and-review)
 - [What CI checks](#what-ci-checks)
-- [Recording decisions: `docs/DESIGN_NOTES.md`](#recording-decisions-docsdesign_notesmd)
+- [Recording changes](#recording-changes)
 - [Licence](#licence)
 
 ## What contributions are welcome
@@ -115,14 +115,14 @@ Other places:
 | `docs/SPECIFICATION.md` | The design specification: threat model, memory design, cryptography, file format, storage, commands, test plan |
 | `docs/FORMAT.md` | The vault file format, normative |
 | `docs/THREAT_MODEL.md` | What pwv defends against, and what it does not |
-| `docs/DESIGN_NOTES.md` | Dated record of decisions, deviations and exceptions (newest last) |
+| `docs/EXCEPTIONS.md` | Standing exceptions to the rules: surviving mutants, coverage exceptions, heap copies, dependency exceptions |
+| `CHANGELOG.md` | User-visible changes per version |
 | `docs/DEVELOPMENT.md` | Full list of checks, CI workflows, release procedure |
 
 Code comments and notes often cite "spec Section N" or test IDs such as
 `T-STORE-3`. The section numbers refer to pwv's design specification,
 [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md), which explains the
-reasoning behind every rule below; where a dated entry in
-`docs/DESIGN_NOTES.md` records a later decision, that entry wins. The test IDs and what proves each one are listed by
+reasoning behind every rule below. The test IDs and what proves each one are listed by
 `python3 -I scripts/test_ids.py --markdown`.
 
 ## The rules
@@ -168,8 +168,9 @@ think is right, open an issue and make the case; do not work around it.
    a build, and the owner starts a size review when they judge it necessary.
    No new traits, generics or macros beyond what already exists.
 10. **No new runtime dependency** without an issue agreeing to it first
-   and a dated justification in `docs/DESIGN_NOTES.md` that explains why 50
-   lines written by hand would not do. Dev-only dependencies (for tests)
+   and a justification under "Dependency exceptions" in
+   `docs/EXCEPTIONS.md` that explains why 50 lines written by hand would
+   not do. Dev-only dependencies (for tests)
    are less strict but still need a reason.
 11. **When you use a third-party API**, check it against the exact version
    in `Cargo.lock` (its documentation or source) and note that version in
@@ -224,10 +225,12 @@ be timing-sensitive without a generous margin.
       `tokei`; CI prints it in the job summary).
 - [ ] New production code is covered by tests (CI measures this; see
       [What CI checks](#what-ci-checks)).
-- [ ] User-visible changes are documented in `README.md`; format changes in
+- [ ] User-visible changes have a line under `## [Unreleased]` in
+      `CHANGELOG.md` and are documented in `README.md`; format changes in
       `docs/FORMAT.md`.
-- [ ] Decisions, deviations and exceptions are recorded in
-      `docs/DESIGN_NOTES.md`.
+- [ ] Changes of specified behaviour are in `docs/SPECIFICATION.md`, and
+      exceptions in `docs/EXCEPTIONS.md` (see
+      [Recording changes](#recording-changes)).
 - [ ] Commits are focused, with messages that say what changed and why
       (a short summary line, then details if needed).
 
@@ -276,7 +279,7 @@ blocks must be fully covered; overall coverage must stay at or above 85 %,
 and no module may drop more than 0.5 points below `coverage/baseline.json`.
 A line that cannot reasonably be covered (for example a defensive error
 path the operating system never takes) can be listed, with a reason,
-under "Coverage exceptions" in `docs/DESIGN_NOTES.md`. The `coverage-report`
+under "Coverage exceptions" in `docs/EXCEPTIONS.md`. The `coverage-report`
 job's summary shows exactly which lines are uncovered.
 
 **Nightly** (on `main`), CI also runs Miri and AddressSanitizer, long
@@ -286,19 +289,33 @@ checks that the tests catch deliberately planted bugs. These do not block
 a pull request; if one fails after a merge, the maintainer follows up,
 and may ask you for help.
 
-## Recording decisions: `docs/DESIGN_NOTES.md`
+## Recording changes
 
-`docs/DESIGN_NOTES.md` is the project's memory. Add a dated entry at the end
-(`## YYYY-MM-DD — short title`) when your change:
+Every change is recorded where a reader will look for it, in the same pull
+request as the change itself:
 
-- deviates from a rule above, or interprets something ambiguous;
-- adds a dependency (with the justification described in rule 10);
-- adds a coverage exception (in the "Coverage exceptions" table, with the
-  date and the reason);
-- leaves a surviving mutant (in the "Surviving mutants" table, with its
-  exact `cargo-mutants` name, the date, and why no test can catch it).
+- **A user-visible change** (a new or changed command, option, prompt,
+  message, or default; a fixed bug a user could notice): one line under
+  `## [Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md), in the section that
+  fits (Added, Changed, Removed, Fixed, Security). Say what changed for
+  the user, not how.
+- **A change of specified behaviour**, or a clarification of something
+  the specification leaves open: an edit to
+  [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md), as normal
+  specification text. Choose the more conservative reading where the
+  specification is ambiguous (its rule 10).
+- **An exception to a rule:** a row in
+  [`docs/EXCEPTIONS.md`](docs/EXCEPTIONS.md) under its heading: "Surviving
+  mutants" (the exact `cargo-mutants` name and why no test can catch it),
+  "Coverage exceptions" (the line and why no test can reach it), "Heap
+  copies" (a secret outside the arena, rule 1), or "Dependency exceptions"
+  (rule 10). CI reads the first two tables. Drop a row when its code goes.
+- **A reason for a code shape** (why a constant, timeout, check order or
+  test split is what it is): a comment at that code, stating the fact and
+  the measurement in one to three sentences.
 
-Keep entries factual: what changed, why, and how it was checked.
+History (what was tried, CI runs, superseded decisions) is not recorded:
+the pull request and git history keep it.
 
 ## Licence
 

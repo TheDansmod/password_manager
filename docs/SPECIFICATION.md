@@ -6,10 +6,11 @@
 > kinds of content were removed: the specification of a one-off importer
 > for a predecessor program, which matters only to that program's users
 > (Sections 12.1 and 12.3), and instructions addressed to the original
-> implementer. Where [`DESIGN_NOTES.md`](DESIGN_NOTES.md) records a later
-> decision or a deviation, that dated entry takes precedence over this
-> text. Test IDs (`T-...`) are listed, with what proves each one, by
-> `python3 -I scripts/test_ids.py --markdown`.
+> implementer. The standing exceptions to its rules (surviving mutants,
+> coverage exceptions, heap copies, dependency exceptions) are listed in
+> [`EXCEPTIONS.md`](EXCEPTIONS.md); user-visible changes per version are in
+> [`CHANGELOG.md`](../CHANGELOG.md). Test IDs (`T-...`) are listed, with
+> what proves each one, by `python3 -I scripts/test_ids.py --markdown`.
 
 ## 1. Purpose, scope, and S10 verdict
 
@@ -77,15 +78,15 @@ Auditability is the primary engineering constraint: a reviewer must be able to r
 
 **Simplicity.** Auditability remains the primary constraint. CI reports the production line count per module group (T-ENG-6: tokei, excluding tests, fuzz targets, comments, blank lines, and `#[cfg(test)]` items; `lib.rs` is counted with `cli` + `main`). The report never fails a build. The owner initiates a size review when they judge it necessary.
 
-**Dependency policy.** Runtime dependencies are limited to the list below. Each additional crate requires a justification line in `DESIGN_NOTES.md` and must pass `cargo deny`. Pin exact versions in `Cargo.lock` and verify APIs against the pinned version at implementation time.
+**Dependency policy.** Runtime dependencies are limited to the list below. Each additional crate or feature requires a justification under "Dependency exceptions" in `EXCEPTIONS.md` and must pass `cargo deny`; so does each `cargo deny` skip or ignore. Pin exact versions in `Cargo.lock` and verify APIs against the pinned version at implementation time. Default features are disabled wherever they pull in code pwv does not need.
 
 | Crate | Purpose | Notes |
 | --- | --- | --- |
 | `argon2` (RustCrypto), features `zeroize` | KDF | Use `hash_password_into_with_memory` with arena-owned blocks; the allocating `hash_password_into` leaves derived blocks in an unwiped `Vec` |
-| `chacha20poly1305` (RustCrypto) | AEAD | `XChaCha20Poly1305`; in-place `encrypt_in_place_detached` and `decrypt_in_place_detached` only |
+| `chacha20poly1305` (RustCrypto) | AEAD | `XChaCha20Poly1305`; in-place detached encryption and decryption only. In `aead` 0.6, `encrypt_in_place_detached` and `decrypt_in_place_detached` are deprecated and forward to `AeadInOut::{en,de}crypt_inout_detached`, which `crypto` calls directly on one in-place buffer. On a failed tag the buffer is zeroized |
 | `zeroize` | Wiping | Volatile writes plus compiler fence |
 | `getrandom` | OS CSPRNG | `getrandom(2)`; no userspace RNG state to leak |
-| `rustix` (or `libc` if a call is missing) | Syscalls | `mmap`, `mprotect`, `mlock`, `madvise`, `prctl`, `setrlimit`, `termios`, `poll`, `flock`, `fsync`, `statfs` |
+| `rustix` (or `libc` if a call is missing) | Syscalls | `mmap`, `mprotect`, `mlock`, `madvise`, `prctl`, `setrlimit`, `termios`, `poll`, `flock`, `fsync`, `statfs`. `libc` provides `sigaction`, which `rustix` lacks as a safe call |
 | `unicode-normalization` | NFC normalisation of the master password | Per RFC 8265 |
 | `arboard`, features `wayland-data-control` (optional cargo feature `clipboard`, default on) | Clipboard | Use `SetExtLinux::exclude_from_history()` |
 
@@ -112,7 +113,7 @@ The program is a strict layering of twelve small modules with no dependency cycl
 | `alloc` | Zeroizing global allocator (defence in depth) | — | Yes |
 | `sys` | Process hardening and thin syscall wrappers; the only module that names `rustix` or `libc` | — | Yes |
 
-**Layering rule.** A module may depend only on modules below it in this order: `cli` → `clip`, `term`, `store`, `vault`, `gen` → `format`, `crypto` → `secmem` → `sys`. `alloc` is independent. The rule is enforced by a test that greps `use crate::` statements (Section 14, T-ENG-3).
+**Layering rule.** The modules form five bands: `cli`; then `clip`, `term`, `store`, `vault`, `gen`; then `format`, `crypto`; then `secmem`; then `sys`. A module may use only modules in a strictly lower band, so modules of the same band never use each other (for example, `crypto` cannot use `format`, so the file-level key lifecycle, which needs header bytes, lives in `vault`). `alloc` uses no crate module, and only `main.rs` uses it. `main.rs` uses only `cli`, `sys`, and `alloc`; `lib.rs` only declares the modules. The rule is enforced by a test that checks every `crate::` path, not only `use` statements (Section 14, T-ENG-3). Edition 2024 reserves `gen`, so that module is declared and named `r#gen`.
 
 ```text
 cli
@@ -135,24 +136,27 @@ Dependencies run only downward. `secmem` is the single destination for secret by
 6. The payload ciphertext is copied into the arena and decrypted in place.
 7. `format` validates the canonical plaintext, and `vault` builds an index of offsets into it.
 
-**Data flow on save**
+**Data flow on a mutation and save**
 
-1. `vault` serialises the new canonical plaintext into the arena's scratch half and pads it.
-2. `crypto` encrypts it in place there, so plaintext never exists outside the arena.
-3. The resulting ciphertext is copied into a heap `Vec`, and the scratch half becomes the live half. The previous live half is zeroised.
+1. A `vault` operation validates its input, then writes the complete new canonical body, padded, into the arena's scratch half. The writer re-validates its own output, so a non-canonical body is an error, never a file. The halves are then swapped, and the previous live half is zeroised. On any error the scratch half is wiped and the live half is unchanged, byte for byte.
+2. To save, `vault` copies the live body into the scratch half, and `crypto` encrypts it in place there, so plaintext never exists outside the two halves.
+3. The ciphertext and tag are copied into a heap `Vec`; the scratch copy is decrypted back in place, which verifies the file just produced, and then wiped.
 4. `store` performs the atomic write and the backup rotation, then updates the rollback-state file.
+
+Keeping the save apart from the operation lets the guided `add` run `add` and then one `set` per field, and save once. Cancelling it is `rm`, which restores the identical body (the canonical form is unique) without a save.
 
 **Repository layout**
 
 ```
 pwv/
   Cargo.toml, Cargo.lock, rust-toolchain.toml, deny.toml, clippy.toml
-  README.md, CONTRIBUTING.md, SECURITY.md, LICENSE
-  docs/    SPECIFICATION.md, FORMAT.md, THREAT_MODEL.md, DESIGN_NOTES.md,
+  README.md, CHANGELOG.md, CONTRIBUTING.md, SECURITY.md, LICENSE
+  docs/    SPECIFICATION.md, FORMAT.md, THREAT_MODEL.md, EXCEPTIONS.md,
            DEVELOPMENT.md
   src/  main.rs lib.rs cli.rs term.rs clip.rs vault.rs format.rs
         crypto.rs gen.rs store.rs secmem.rs alloc.rs sys.rs
         wordlist.txt   (205,690-word list, MIT licence, embedded with include_str!)
+        wordlist.LICENSE   (its licence; shipped with every release binary)
   tests/   integration, PTY end-to-end, memory-canary, crash-consistency
   tests/vectors/   golden vault files, KAT vectors
   fuzz/    cargo-fuzz targets and seed corpora
@@ -173,10 +177,10 @@ Invariant M is achieved by four layers: process hardening, a single locked arena
 These steps execute in this order, before argument parsing and before any allocation that could hold user input. Failure of any step except step 6 aborts the program.
 
 1. `setrlimit(RLIMIT_CORE, {0, 0})`. This disables file core dumps and lowers the hard limit irreversibly.
-2. `prctl(PR_SET_DUMPABLE, 0)`. With the default `fs.suid_dumpable = 0`, this suppresses core dumps entirely, including those collected through a piped `core_pattern` (for example `systemd-coredump`). It also blocks `ptrace` attach and `/proc/<pid>/mem` access by same-UID, non-root processes (adversary A4).
+2. `prctl(PR_SET_DUMPABLE, 0)`. With the default `fs.suid_dumpable = 0`, this suppresses core dumps entirely, including those collected through a piped `core_pattern` (for example `systemd-coredump`). It also blocks `ptrace` attach and `/proc/<pid>/mem` access by same-UID, non-root processes (adversary A4). systemd sets `fs.suid_dumpable = 2`, under which the kernel still pipes cores of non-dumpable processes to the helper, and `RLIMIT_CORE = 0` is not enforced for pipes (the arena and the KDF region are excluded anyway, by `MADV_DONTDUMP`). pwv does not change the setting: `doctor` fails its "Core dumps" check unless it is 0 (Section 9.4), and T-MEM-5's `coredumpctl` clause is verified on a host with 0.
 3. `umask(0o077)`, so every file the process creates is private by construction.
 4. Verify that fd 1 is a TTY (`isatty`), and fd 0 too, except that `import --from-stdin` reads fd 0 from a pipe (Section 12.2). Refuse otherwise, to prevent accidental piping of secrets into logs. Tests use a PTY.
-5. Install a panic hook that writes one fixed string (`"internal error"`) by raw `write(2)` to fd 2 and never formats the panic payload. Use `panic = "unwind"` so that `Drop`, and therefore zeroisation, runs during unwinding.
+5. Install a panic hook that writes one fixed string (`"internal error"`) by raw `write(2)` to fd 2 and never formats the panic payload. Use `panic = "unwind"` so that `Drop`, and therefore zeroisation, runs during unwinding. `main` runs the CLI inside `catch_unwind`: after a panic, every `Drop` has run (the session's clears the clipboard, Section 11.3), and the exit code is 5.
 6. Read `RLIMIT_MEMLOCK`. If the soft limit is below the hard limit, raise the soft limit to the hard limit. Record the effective value for Sections 5.2 and 5.4.
 
 ### 5.2 `SecureArena`: the single home of all secrets
@@ -192,18 +196,20 @@ The data region is partitioned once into **fixed, named slots**. There is no gen
 | Slot | Size | Contents |
 | --- | --- | --- |
 | `Input` | 4 KiB | Raw bytes of any line typed by the user (commands, field values, passwords) |
-| `Pw1`, `Pw2` | 1 KiB each | Master password entry and confirmation; NFC-normalised copy |
+| `Pw1`, `Pw2` | 1 KiB each | Master password entry and confirmation; NFC-normalised copy. Outside `init`, unlock, and `passwd`: the entry name (`Pw1`) and field key (`Pw2`) of the current command, kept across a later prompt that overwrites `Input`; the answer to the rollback prompt (`Pw2`) |
 | `Kek`, `Dek`, `NewDek` | 32 B each | Key material |
 | `Gen` | 1 KiB | Freshly generated password or passphrase |
 | `Clip` | 1 KiB | The value currently on the clipboard, for clear-if-unchanged comparison |
-| `VaultA`, `VaultB` | (data − above) / 2 each | Live and scratch copies of the canonical plaintext body (double buffer) |
+| `VaultA`, `VaultB` | (data − above) / 2 each | Live and scratch copies of the canonical plaintext body (double buffer). The scratch half also holds the first entry of a value entered twice, and the body read by `import` |
+
+Every command ends by wiping `Input`, `Pw1`, `Pw2`, `Gen`, `Kek`, `NewDek`, and the scratch half. A slot's bytes past its current length are always zero.
 
 **Type contract** (Rust-level, enforced by the compiler):
 
 - `SecureArena` is `!Send`, `!Sync`, and not `Clone`. Its `Drop` runs `zeroize` over the full data region, then `munlock`, then `munmap`.
 - `SecretSlot<'a>` is a `&'a mut` view of one slot plus a current length. Borrowing rules make concurrent aliasing of a slot impossible. Its `Drop` zeroizes the used prefix. `clear()` zeroizes eagerly.
 - Neither type implements `Clone`, `Copy`, `Display`, `Serialize`, or a `Deref` to `[u8]`. `Debug` prints `[REDACTED; n bytes]`. Access is only through `expose(&self) -> &[u8]` and `expose_mut(&mut self) -> &mut [u8]`, so every read site is greppable.
-- Comparisons of secret values use `subtle::ConstantTimeEq`, or a small hand-written constant-time loop if adding `subtle` would breach the dependency budget.
+- Comparisons of secret values use `crypto::ct_eq`, a small hand-written constant-time loop (no `subtle` dependency).
 
 **Vault body capacity.** `VaultA` and `VaultB` bound the maximum plaintext. At the default 1 MiB this is about 500 KiB, which corresponds to roughly 3,000 typical entries. Exceeding it is a clean, reported error on save, never a reallocation.
 
@@ -214,6 +220,9 @@ This is a `#[global_allocator]` wrapper around `std::alloc::System`. It provides
 - `dealloc`: `zeroize` the full `layout.size()` bytes, then free.
 - `realloc`: allocate a new block, copy, `zeroize` the old block, then free it. Never grow in place, so no stale prefix survives a move.
 - `alloc_zeroed` is delegated unchanged.
+- Wipes are volatile stores, a 64-bit word at a time where aligned, so that none may be elided.
+
+`main.rs` installs `ZeroizingAlloc::new(false)`. `lib.rs` under `cfg(test)`, and every test crate, install `ZeroizingAlloc::new(true)`, which also checks every block is zero just before it is freed (T-MEM-6); `tests/eng.rs` enforces that every test crate does.
 
 Limitation: this layer does not cover allocations that are never freed, such as `std`'s global stdout `LineWriter`. Section 5.5 removes that path entirely. The measured overhead is negligible at this program's allocation volume; T-PERF-1 confirms it.
 
@@ -225,8 +234,8 @@ Therefore:
 
 1. Allocate the blocks in a dedicated `mmap` region (`KdfRegion`, guard pages, `MADV_DONTDUMP`) and pass them to `Argon2::hash_password_into_with_memory`. Never use `hash_password_into`, which allocates an ordinary `Vec` and frees it unwiped.
 2. Attempt to `mlock` the region. On success, proceed silently.
-3. On failure, typically because a 256 MiB region exceeds the 8 MiB default limit, proceed but print a single notice per unlock. The notice names the effective `RLIMIT_MEMLOCK` and the remedy: encrypted swap, or a raised limit via `/etc/security/limits.d/` or `LimitMEMLOCK=` in a systemd user unit. `--require-locked-kdf` turns this case into a refusal.
-4. `zeroize` the region immediately after derivation, then `munmap` it. The exposure window equals the derivation time, which is about 1 s.
+3. On failure, typically because a 256 MiB region exceeds the 8 MiB default limit, proceed but print a single notice per unlock, also when the password then proves wrong. The notice names the effective `RLIMIT_MEMLOCK` and the remedy: encrypted swap, or a raised limit via `/etc/security/limits.d/` or `LimitMEMLOCK=` in a systemd user unit. `--require-locked-kdf` turns this case into a refusal (exit 4).
+4. `zeroize` the region immediately after derivation, `munlock` it, then `munmap` it. The exposure window equals the derivation time, which is about 1 s. Then call `sys::scrub_stack()`: Argon2 keeps a block hash and address blocks on its own stack, which it does not wipe.
 
 ### 5.5 Prohibition of standard stdio
 
@@ -291,19 +300,20 @@ C &= \mathrm{XChaCha20Poly1305.Seal}(\mathrm{DEK},\ n_p,\ \mathrm{pad}(\mathit{b
 - `AAD_w` covers the magic, version, flags, vault ID, KDF identifier and parameters, and salt. Tampering with the KDF parameters therefore makes unwrap fail rather than silently deriving a different key.
 - `AAD_p` additionally covers the wrapped DEK, the generation counter, the payload nonce, and the payload length.
 - The generation counter lies outside `AAD_w`. A save therefore does not need the KEK, and the KEK is wiped immediately after unlock.
+- Normalisation applies exactly this formula: the OpaqueString profile's mapping of non-ASCII spaces to U+0020 is not applied. A password that is not UTF-8, or whose NFC form exceeds the 1 KiB slot (NFC can expand a string), is rejected.
 
 ### 6.3 Lifecycle rules
 
-- **init.** Generate the salt, DEK, and vault ID; derive the KEK; wrap; write generation 1.
-- **unlock.** Derive the KEK, unwrap the DEK, wipe the KEK and the password, then decrypt. A tag failure at either layer produces exactly one message, "wrong password or damaged vault". This prevents an oracle that distinguishes the two cases.
+- **init.** Generate the salt, DEK, and vault ID; derive the KEK; wrap; write generation 1. (The header is created with generation 0, which is never written; the first save writes 1.)
+- **unlock.** Derive the KEK, unwrap the DEK, wipe the KEK and the password, then decrypt. A tag failure at either layer produces exactly one message, "wrong password or damaged vault". This prevents an oracle that distinguishes the two cases. The two cases also cost the same work: after a failed unwrap, the payload is still copied and authenticated, under the KEK just derived as a stand-in key whose result is discarded (nothing is ever sealed under it), and then the unwrap's error is returned. Unlock takes one attempt; a wrong password exits with code 2.
 - **save.** Fresh `n_p` from `getrandom`; generation incremented by 1 with overflow checked; `W` and `n_w` unchanged.
-- **passwd.** Fresh salt, fresh DEK, fresh `n_w` and `n_p`, with optionally new KDF parameters, then a full re-encryption. Rotating the DEK is mandatory. Otherwise an attacker holding an old file plus the old password could unwrap the unchanged DEK and decrypt every future file.
+- **passwd.** Fresh salt, fresh DEK, fresh `n_w` and `n_p`, with optionally new KDF parameters, then a full re-encryption. Rotating the DEK is mandatory. Otherwise an attacker holding an old file plus the old password could unwrap the unchanged DEK and decrypt every future file. The vault ID and the generation sequence are kept. The current password is verified by deriving its KEK and unwrapping the DEK into `NewDek`, which is wiped at once. The new DEK is generated into `NewDek` and adopted only after the new file is durably written.
 
 ### 6.4 Parameter policy
 
 - **Accepted on read:** m ∈ \[65,536, 4,194,304\] KiB (64 MiB to 4 GiB), t ∈ \[1, 20\], p = 1, salt length 32. Out-of-range values are rejected before any allocation, which defeats denial of service through a crafted header.
 - **Written:** never below m = 65,536 KiB and t = 3. Configurable via `init` or `passwd` with `--kdf-memory <MiB>` and `--kdf-time <t>`.
-- **Test builds only:** the cargo feature `testkdf` lowers the read floor to 8 KiB so that tests run fast. CI verifies that release artefacts are built without it.
+- **Test builds only:** the cargo feature `testkdf` lowers the floor of m to 8 KiB, on read and on write (t ≥ 3 is still enforced on write), so that tests and the golden vaults (T-COMPAT-1) are cheap. Production builds refuse those vaults on read. The `testkdf` error message for out-of-range KDF memory contains the marker `PWV_TESTKDF`, and CI verifies that release artefacts contain neither marker (T-ENG-7).
 
 ### 6.5 Master-password policy and cost model
 
@@ -320,6 +330,8 @@ Here M\_dev is device memory and τ\_dev is one evaluation's latency on that dev
 A user-chosen password must have at least 16 characters and an estimate of at least 10¹⁴ guesses. The estimate is computed by `pwv` itself, in place in the arena, so the password never reaches the heap; no strength library is used. It penalises repeated runs, sequences, keyboard walks (rows, columns, and diagonals, shifted digits included), words of the embedded list and a few common roots it lacks (also in "leet" spelling), years 1900–2099, and common or repeated separators between words. Below either limit, the password is rejected, unless the user passes `--accept-weak-password` and types a confirmation sentence. A user who declines the generated passphrase is warned that a chosen password is usually weaker.
 
 The password must be entered twice; the two entries are compared in constant time inside the arena.
+
+**Flow.** `init` and `passwd` ask "Use a generated passphrase? [Y/n]"; the default is yes. A generated passphrase is shown once; Enter clears the screen and scrollback, and the user then types it back hidden, which is compared in constant time with the `Gen` slot (the second entry). A chosen password gets the warning, two hidden entries, then the policy. `--accept-weak-password` (an option of `init` and `passwd`) also requires typing the sentence `I accept a weak master password`.
 
 ## 7. Vault file format (normative; mirrored in `FORMAT.md`)
 
@@ -378,6 +390,10 @@ The file length must equal exactly 200 + L. The reader checks the length against
 | `value_len` | u16 | 0 – 4,096 |
 | `value` | `value_len` | UTF-8; no controls except LF (0x0A) |
 
+A *control* is a character of Unicode general category Cc: C0, DEL, and C1 (Rust's `char::is_control`). *Whitespace* is the Unicode `White_Space` property. Case-folding of keys is ASCII-only (A–Z to a–z). Bidirectional controls such as U+202E are valid content; `term::sanitize` makes them visible (Section 9.3).
+
+Each constraint has its own error variant, so that a refusal names the exact constraint. An error about an entry names at most its 0-based index, never content (rule 8).
+
 ### 7.3 Canonical form
 
 The canonical form requires three things:
@@ -416,24 +432,33 @@ Every mutation is saved immediately with a write-to-temp, `fsync`, rename, `fsyn
 
 Overrides are `--vault <path>` and the environment variable `PWV_VAULT`. No other paths are hard-coded (E2).
 
+- `XDG_*` values that are empty or relative are ignored, as the XDG Base Directory specification requires, and so is a relative `HOME`. An empty `--vault` or `PWV_VAULT` is an error (exit 4), never a fallback to another vault. The state path needs `HOME` or `XDG_STATE_HOME`, even with `--vault`.
+- Temporary files are named `.<vault name>.tmp.<16 hex>` beside the vault; the copy fallback of Section 8.3 uses the same name, so the open-time cleanup covers it. The state directory holds `state`, its lock `state.lock`, and temporaries `.state.tmp.<16 hex>`.
+- Missing directories are created with mode 0700, and the parent of each new directory is `fsync`ed, deepest first, so that the new entries survive a power loss. The parents are opened following symlinks: they are the user's own directories.
+
 ### 8.2 Open-time checks (fail closed)
 
-1. `lstat` the directory and the vault. Each must be owned by the effective UID; the directory must be a directory and the vault a regular file, never a symlink. Open with `O_NOFOLLOW | O_CLOEXEC`.
-2. `mode & 0o077 == 0` for both. A violation produces an exact `chmod` remedy in the error message.
-3. `statfs`: refuse filesystems whose permission bits are synthetic, namely `fuseblk` (ntfs-3g), `ntfs3`, `vfat`, `exfat`, and `msdos`, `9p`. Override with `--allow-foreign-fs`. This closes S8: a vault on the Windows partition is refused by default.
-4. `flock(LOCK_EX | LOCK_NB)` on the lock file for the whole session. If the lock is held, report "vault is open in another session" and exit (R3).
-5. Remove any stale `.vault.pwv.tmp.*` files left by an interrupted save. They are ciphertext, so removal is hygiene only.
-6. Read the file. Size cap: 200 bytes + 16 MiB.
+1. Open the directory with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`: it must be a directory, never a symlink, checked without a race.
+2. `statfs` on it: refuse filesystems whose permission bits are synthetic, namely every FUSE mount (`statfs` reports one magic number for all of them, so `fuseblk` (ntfs-3g) cannot be told apart from others), `ntfs3` and the older `ntfs` driver, `vfat`, `exfat`, `msdos`, and `9p` (WSL2's Windows drives). Override with `--allow-foreign-fs`. This closes S8: a vault on the Windows partition is refused by default. This check comes before the owner and mode checks: on a foreign filesystem those are synthetic, and would give a misleading error.
+3. The directory must be owned by the effective UID, with `mode & 0o077 == 0`. A violation produces an exact `chmod` remedy in the error message.
+4. `lstat` the vault: a regular file, never a symlink, owned by the effective UID, `mode & 0o077 == 0`. This happens before the lock file is created, so open never creates anything when the vault is missing (B1).
+5. Open or create the lock file with `O_NOFOLLOW`, mode 0600, and check its owner, type, and mode, then `flock(LOCK_EX | LOCK_NB)` on it for the whole session. If the lock is held, report "vault is open in another session" and exit (R3).
+6. Remove any stale `.vault.pwv.tmp.*` files left by an interrupted save. They are ciphertext, so removal is hygiene only.
+7. Only now, under the lock, open the vault with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (a planted FIFO cannot block), check it again with `fstat`, parse the 184-byte header, and compare its claimed length with the file size before allocating the buffer. Size cap: 200 bytes + 16 MiB. Reading before the lock could return a file that a concurrent session was replacing.
+
+`--allow-foreign-fs` waives only the `statfs` check. Owner and mode are still enforced, so a default ntfs-3g mount (owner `nobody`, mode 0777) stays refused even with the flag; it opens only if the mount reports the user's UID and private modes (for example `uid=`, `umask=077`). The state directory gets the same checks and the same flag.
 
 ### 8.3 Save protocol
 
 1. Produce the new file bytes in memory (Section 4).
-2. **Rotate backups.** Rename `.4` → `.5`, `.3` → `.4`, `.2` → `.3`, and `.1` → `.2`. Then `link(vault.pwv, vault.pwv.1)`. If hard links are unsupported, fall back to copy and `fsync`.
+2. **Rotate backups.** Rename `.4` → `.5`, `.3` → `.4`, `.2` → `.3`, and `.1` → `.2`, and after each rename `unlink` the old name, ignoring `ENOENT`. Then `link(vault.pwv, vault.pwv.1)`. If hard links are unsupported (`EPERM`, `EOPNOTSUPP`, `ENOSYS`), fall back to a copy written by the same atomic protocol, reading at most the largest valid vault size. (A crash between `link` and step 4 leaves `.1` as a second name of the vault; after five such crashes every backup name is the vault's inode, and `rename` between two names of one inode does nothing, by POSIX. Without the `unlink`, `.1` would then survive, and every later `link` would fail.)
 3. Create `.vault.pwv.tmp.<16 hex>` with `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC`, mode 0600. Write all bytes, then `fsync` the file.
 4. `renameat` the temporary file over `vault.pwv`. This step is atomic.
 5. `fsync` the directory file descriptor.
 6. Update the rollback-state file by the same protocol (temp, `fsync`, rename, `fsync` its directory).
 7. Only now report success to the UI.
+
+A save first checks the new file with `format::split_file`, so a malformed file is refused before anything on disk changes. On an I/O error after the temporary file exists, it is removed.
 
 **Crash-state analysis**, which T-STORE-2 verifies at each point:
 
@@ -447,10 +472,10 @@ Overrides are `--vault <path>` and the environment variable `PWV_VAULT`. No othe
 
 ### 8.4 Rollback detection (S11)
 
-The state file holds one line per known vault, `<vault_id hex> <generation>`. On open, let g\_f be the file's generation and g\_s the recorded one.
+The state file holds one line per known vault, `<vault_id hex> <generation>`: 32 lower-case hex digits, one space, a decimal number, and LF. It is parsed strictly (no sign, no CR, a final LF, no duplicate vault IDs) and holds at most 1 MiB. A malformed or larger file is refused as damaged (exit 3), never truncated or ignored, because ignoring it would silently disable G3; the user can inspect or delete it. Writes happen under `state.lock`, because sessions on different vaults may save at the same time, and never lower a recorded value. On open, let g\_f be the file's generation and g\_s the recorded one. The check uses the header that unlock authenticated, never the unauthenticated bytes.
 
 - **g\_f ≥ g\_s, or unknown vault.** Proceed. The vault may have been saved elsewhere, for example after sync.
-- **g\_f < g\_s.** Show "This vault is older than the last version saved on this machine (generation g\_f < g\_s). It may have been rolled back or restored from backup." Continuing requires typing `yes`. The next save writes generation max(g\_f, g\_s) + 1, so the counter never regresses.
+- **g\_f < g\_s.** Show "This vault is older than the last version saved on this machine (generation g\_f < g\_s). It may have been rolled back or restored from backup." Continuing requires typing exactly `yes`. The next save writes generation max(g\_f, g\_s) + 1, so the counter never regresses.
 
 This detects rollback but cannot prevent it. Prevention would require trusted monotonic storage (Section 19).
 
@@ -498,20 +523,24 @@ Read-only commands (`ls`, `show`, `reveal`, `copy`, `gen` without storing) never
 
 The `gen` options `--len`, `--classes`, `--symbols`, `--no-ambiguous`, `--words`, and `--sep` are specified in Section 10.
 
+**Names, keys, and collisions.** A collision means that the new name or key belongs to a *different* entry or field: `mv x x` is a no-op, and `mvfield` may change only the letter case of a key. `set`, `unset`, and `mvfield` find keys ASCII-case-insensitively, the rule the format uses for uniqueness; `set` on an existing key replaces the value and keeps the stored spelling of the key. An operation checks, in this order: its input's validity (in the parser's order), lookups (no such entry or field), collisions, the count limits (64 fields, 10,000 entries), then capacity. `init` is a one-shot command only: a session needs an existing vault.
+
 **Deliberately absent: plaintext export (S1).** The vault file itself is the portable artefact. A future export would be encrypted only; this is a non-goal for v1.
 
 ### 9.3 Interaction rules
 
 - All prompts and all output go to `/dev/tty`, never to fd 0 or fd 1. This is why `import` can read data from a stdin pipe while still prompting on the terminal.
-- **Tokenizer:** whitespace-separated arguments, double quotes for names containing spaces, and backslash escapes only for `\"` and `\\`. Any other backslash sequence is an error, never silently accepted. The tokenizer is fuzzed (T-FUZZ).
-- **Default sensitivity:** a field is marked sensitive if its key, compared case-insensitively, is one of `password`, `passphrase`, `pin`, `secret`, `otp`, `totp`, `cvv`, `token`, `api key`, `recovery codes`, or if its value was generated. Users override with `--sensitive` or `--plain`.
-- **Display sanitisation:** every name, key, and value printed is passed through `term::sanitize`. It renders C0 and C1 controls, DEL, and the bidirectional overrides U+202A–U+202E and U+2066–U+2069 as visible escapes such as `\x1b` or `\u{202e}`. This prevents terminal-escape injection and display spoofing from imported data.
-- **Signals:** a minimal `sigaction` handler for SIGINT, SIGTERM, SIGHUP, and SIGQUIT only sets an atomic flag. SIGINT cancels the current command and returns to the prompt. The others trigger an orderly exit: clear clipboard, restore `termios`, wipe, exit. `termios` is also restored by a `Drop` guard.
-- **Exit codes:** 0 success; 1 user error; 2 authentication failure; 3 vault integrity or rollback refusal; 4 environment refusal (permissions, `mlock`, filesystem); 5 internal error.
+- **Tokenizer:** arguments separated by spaces and tabs, double quotes for names containing spaces, and backslash escapes only for `\"` and `\\`, inside and outside quotes. Any other backslash sequence is an error, never silently accepted. A quote may start or end inside an argument (`a"b c"d` is `ab cd`), and `""` is an empty argument. At most 24 arguments. A bare `--` ends the options, so that a name starting with `--` (possible through `import`) can be addressed. A line is tokenized in place in the `Input` slot: quotes and escapes are removed by moving bytes towards the front, and arguments are byte ranges into the slot. The arguments of a one-shot command come from the shell and are used as given, not tokenized again. The tokenizer is fuzzed (T-FUZZ).
+- **Default sensitivity:** a field is marked sensitive if its key, compared case-insensitively, is one of `password`, `passphrase`, `pin`, `secret`, `otp`, `totp`, `cvv`, `token`, `api key`, `recovery codes`, if its value was generated, or if it was sensitive before; in `add`, choosing `hidden` input makes it sensitive. Users override with `--sensitive` or `--plain`.
+- **Display sanitisation:** every name, key, and value printed is passed through `term::sanitize`. It renders C0 controls and DEL as `\xNN` (so LF in a value is shown as `\x0a`), C1 controls and the bidirectional overrides U+202A–U+202E and U+2066–U+2069 as `\u{NNNN}`, and a byte that is not UTF-8 as `\xNN`. This prevents terminal-escape injection and display spoofing from imported data. A backslash is not escaped, so that `reveal` shows a password exactly; a value containing the text `\x1b` looks like an escaped ESC, which allows no injection.
+- **Signals:** a minimal `sigaction` handler for SIGINT, SIGTERM, SIGHUP, and SIGQUIT only sets an atomic flag. It is installed without `SA_RESTART`, so a blocking read returns at once. SIGINT cancels the current command and returns to the prompt (a guided `add` is undone without a save). The others, and end of input (Ctrl-D), trigger an orderly exit with code 0: clear clipboard, restore `termios`, wipe, exit. `termios` is also restored by a `Drop` guard.
+- **Idle timeout:** enforced at every prompt, one-shot commands included. On expiry: clear clipboard, wipe, print "Locked after N s without input.", and exit with code 0.
+- **No clipboard:** `copy` and `gen` fail with exit code 4 and a fixed message when no clipboard is reachable, and with another fixed message in a build without the `clipboard` feature. `gen --show` prints the value before it tries the clipboard.
+- **Exit codes:** 0 success; 1 user error; 2 authentication failure; 3 vault integrity or rollback refusal; 4 environment refusal (permissions, `mlock`, filesystem); 5 internal error. In detail: a body too large for the arena is 1 (`--arena-size` fixes it); a missing vault at open, or an existing one at `init`, is 1; a damaged state file is 3; path, file type, owner, mode, foreign filesystem, lock, and I/O errors of `store` are 4; a panic is 5.
 
 ### 9.4 `doctor` checks
 
-`doctor` prints a pass, warn, or fail line per check with a one-line remedy, and exits 0 or 1 accordingly.
+`doctor` prints a pass, warn, or fail line per check with a one-line remedy, and exits 0 or 1 accordingly. "KDF memory lockable" and "ptrace scope" only warn; "Arena lockable", "Swap", "Hibernation", "Core dumps", and "Vault location" fail (exit 1); "Clipboard history" is informational. A swap device counts as protected only if it is `/dev/zram*`, or `/dev/dm-*` whose dm UUID starts with `CRYPT-`.
 
 | Check | Source | Pass condition |
 | --- | --- | --- |
@@ -530,7 +559,7 @@ The generator outputs a string drawn exactly uniformly from the set of policy-va
 
 ### 10.1 Interface
 
-`trait ByteSource { fn fill(&mut self, buf: &mut [u8]) -> Result<()>; }` and `fn generate<R: ByteSource>(rng: &mut R, policy: &Policy, out: &mut SecretSlot) -> Result<Entropy>`. The trait is a one-method trait defined in `gen`, which avoids a `rand_core` dependency.
+`trait ByteSource { fn fill(&mut self, buf: &mut [u8]) -> Result<()>; }` and `fn generate(rng: &mut dyn ByteSource, policy: &Policy, out: &mut SecretSlot) -> Result<Entropy>`. The trait is a one-method trait defined in `gen`, which avoids a `rand_core` dependency; it is passed as a trait object, since rule 7 allows no generics.
 
 Production passes `OsBytes`, a thin wrapper over `getrandom`. Tests pass either a `ByteSource` adapter over a seeded `ChaCha20Rng` (dev-dependency `rand_chacha`) or an exhaustive enumerating mock. Injecting the source is what makes T-GEN deterministic and exhaustive.
 
@@ -538,10 +567,10 @@ Production passes `OsBytes`, a thin wrapper over `getrandom`. Tests pass either 
 
 | Option | Default | Constraint |
 | --- | --- | --- |
-| `--len L` | 20 | 8 – 128 and ≥ the number of required classes |
+| `--len L` | 20 | 8 – 128 (always ≥ the number of required classes, at most 4) |
 | `--classes` | `luds` (lower, upper, digit, symbol) | Non-empty subset; each listed class must appear at least once |
-| `--symbols S` | All 32 ASCII punctuation characters | Printable ASCII 0x21–0x7E, no duplicates, no alphanumerics |
-| `--no-ambiguous` | off | Removes `I l 1 O 0 \` ' " |
+| `--symbols S` | All 32 ASCII punctuation characters | Printable ASCII 0x21–0x7E, no duplicates, no alphanumerics; checked even when `s` is not in `--classes` |
+| `--no-ambiguous` | off | Removes the nine characters ``I l 1 O 0 \ ` ' "`` from every class, a custom `--symbols` included; the symbol class must not become empty |
 
 **Passphrase policy**
 
@@ -549,6 +578,8 @@ Production passes `OsBytes`, a thin wrapper over `getrandom`. Tests pass either 
 | --- | --- | --- |
 | `--words k` | 6 | 4 – 16; uses the embedded list of 205,690 words |
 | `--sep c` | `-` | One printable ASCII character other than a–z |
+
+A lower-case separator is refused because different word sequences could then give the same string, so the true entropy would be below the displayed k · log₂ n. With `-`, every passphrase still decodes in exactly one way: no list word ends where a hyphenated word has its hyphen, so the list is a prefix code over `-`-separated tokens (T-GEN-6 checks this property, T-GEN-4 the decoding). Constraints are checked in this order, and the first failure is reported: length or word count; classes non-empty; symbols are punctuation; no duplicate symbol; symbol class non-empty after `--no-ambiguous`; separator.
 
 ### 10.2 Algorithm and correctness argument
 
@@ -564,7 +595,7 @@ N(L) = \sum_{S \subseteq \{1,\dots,k\}} (-1)^{|S|} \Big(n - \sum_{i \in S} n_i\B
 
 The expected number of stage-2 iterations is nᴸ / N(L). That is about 1.2 at L = 16 and 1.0 at L = 20 for the default policy. Iterations are capped at 10,000; exceeding the cap returns an error. For any valid policy the probability of reaching the cap is below (1 − 0.066)¹⁰⁰⁰⁰, which is effectively zero, so the cap exists only to guarantee termination.
 
-For a passphrase, H = k · log₂ 205,690 ≈ 17.650 · k bits.
+For a passphrase, H = k · log₂ 205,690 ≈ 17.650 · k bits. Each word is found through a table of word offsets computed at compile time, so a lookup takes the same time for every index. Random bytes pass through a 4-byte stack buffer that is zeroed after each draw, and `generate` scrubs the stack before it returns.
 
 **Defaults.** With L = 20 over all 94 characters, H ≈ 131 bits. With the 6-word passphrase, H ≈ 105.9 bits. The computed H is shown to the user after each generation.
 
@@ -581,7 +612,7 @@ All interaction passes through two small modules. `term` owns `/dev/tty`, and `c
 - Open `/dev/tty` once with `O_RDWR | O_CLOEXEC`. If it cannot be opened, exit with code 4.
 - Lines are read in canonical mode by raw `read(2)` into the `Input` slot. The slot is 4 KiB, matching the kernel's canonical line limit of 4,095 bytes.
 - An over-long line is drained to the newline and rejected. It is never truncated silently.
-- **Hidden input** clears `ECHO` (keeping `ICANON` and `ISIG`) under a `TermiosGuard` whose `Drop` restores the saved settings. The signal path restores them as well.
+- **Hidden input** clears `ECHO` (keeping `ICANON` and `ISIG`) under a `TermiosGuard` whose `Drop` restores the saved settings. The signal path restores them as well. Echo is turned off before the prompt is written: the kernel echoes at typing time, so a password typed ahead of the prompt would otherwise be shown.
 - **Waiting** is `poll(tty, timeout)`, where timeout = min(idle deadline, clipboard deadline) − now.
   - Idle expiry: orderly exit (Section 9.3).
   - Clipboard expiry: the clip check in 11.3, then resume waiting.
@@ -602,7 +633,7 @@ The pinned `arboard` exposes `SetExtLinux::exclude_from_history()`. It adds the 
 
 1. The `arboard::Clipboard` object is created lazily on the first copy and reused until the copy expires. Use the `CLIPBOARD` selection only, never `PRIMARY`.
 2. **copy(v):** first validate v as UTF-8. Then call `set().exclude_from_history().text(Cow::Borrowed(v))`. Copy v into the `Clip` slot, and set deadline = now + clip timeout.
-3. **On expiry,** and on every exit path: read the clipboard text. If it equals the `Clip` slot in constant time, set the clipboard to the empty string. Then zero the `Clip` slot. If the clipboard demonstrably holds something else (other text, nothing, another format, text that is not UTF-8), leave it. If it cannot be read at all, set it to the empty string anyway (fail closed: on Wayland the value would otherwise be served until replaced). Zero the slot in every case. Then drop the `Clipboard` object: a value pasted by another client passed through its X11 connection's send buffer, which keeps the bytes until it is freed.
+3. **On expiry,** and on every exit path (a panic included): read the clipboard text. If it equals the `Clip` slot in constant time, set the clipboard to the empty string. Then zero the `Clip` slot. If the clipboard demonstrably holds something else (other text, nothing, another format, text that is not UTF-8), leave it. If it cannot be read at all, set it to the empty string anyway (fail closed: on Wayland the value would otherwise be served until replaced). Zero the slot in every case. Then drop the `Clipboard` object: a value pasted by another client passed through its X11 connection's send buffer, which keeps the bytes until it is freed.
 4. **Ordering at exit:** clear-if-unchanged first, then drop the `Clipboard` object. On X11, `arboard` may hand the current selection to a clipboard manager when it is dropped. Clearing first guarantees that the hand-over carries nothing sensitive.
 5. **One-shot `pwv copy`** stays alive until the deadline, or until Enter is pressed. While waiting it shows `Copied. Clearing in 10 s (Enter to clear now).` The wait is required: on X11, the selection lives only as long as its owning process.
 
@@ -618,10 +649,10 @@ The project also contains a one-off importer for its predecessor program (`tools
 
 ### 12.2 `pwv import --from-stdin`
 
-1. The vault must already be initialised. stdin must be a pipe.
+1. The vault must already be initialised. stdin must be a pipe (`S_ISFIFO`); anything else, a regular file or a terminal included, is refused before the master password is asked.
 2. Raw-read stdin to its end into `VaultB`, the scratch half; the size cap is the slot size. An empty pipe is refused. Only then unlock through `/dev/tty`, so that the prompts of the pipe's producer and of `pwv` never overlap.
 3. Parse with `format::parse_body`. Any error aborts with the exact constraint violated, naming at most the entry index and never any content.
-4. Merge. A name conflict either aborts (the default) or appends `  (imported) `, with `--on-conflict suffix`. The result is one save and one generation increment.
+4. Merge. A name conflict either aborts (the default) or, with `--on-conflict suffix`, appends the suffix ` (imported)` (a space, then `(imported)`). If the suffixed name exceeds 256 bytes, or is itself taken (by an existing or another imported entry), the import is refused; a name is never suffixed twice. The merge uses only the scratch half: the import body is moved to its top, and the merged body written below it, so both together must fit the slot, or the import fails cleanly with a capacity error. The result is one save and one generation increment.
 5. Print `Imported N entries`, so the user can compare it with the producer's own count.
 
 ## 13. Traceability: audit findings to resolutions
@@ -667,7 +698,7 @@ Every finding from the audit of the predecessor program maps to a design element
 
 ## 14. Testing and verification plan
 
-The test suite is the specification's enforcement mechanism. Thirteen families of tests run in CI, and each test ID below is referenced by Section 13. A test may be added or strengthened but never weakened, skipped, or marked `#[ignore]` to make a build pass (Section 17).
+The test suite is the specification's enforcement mechanism. Fourteen families of tests run in CI. Each test ID of the first thirteen is referenced by Section 13; the fourteenth, T-DOC (Section 14.14), keeps the documentation consistent. A test may be added or strengthened but never weakened, skipped, or marked `#[ignore]` to make a build pass (Section 17).
 
 ### 14.1 Known-answer and compatibility tests
 
@@ -740,7 +771,7 @@ The test suite is the specification's enforcement mechanism. Thirteen families o
 | T-E2E-5 | `add` and `set` with duplicate keys, invalid keys, over-length input | Error; prompt shown again; session continues |
 | T-E2E-6 | Idle for timeout + 1 s | Process exits with code 0, the locked message, and a cleared clipboard |
 | T-E2E-7 | SIGINT at a prompt; SIGTERM, SIGHUP, SIGQUIT mid-session | SIGINT cancels the command; the others exit cleanly; `stty -a` afterwards matches the saved state |
-| T-E2E-8 | Entry named with ESC, BEL, and U+202E | Displayed as visible escapes; the terminal title is unchanged |
+| T-E2E-8 | Entry named with ESC, BEL, and U+202E. The format refuses every control character in a name or key, so ESC and BEL are given as input that must be refused; U+202E, U+2066, and U+202A are stored in a name, a key, and a value | ESC and BEL refused and never written raw to the terminal; the stored characters displayed as visible escapes; the terminal title is unchanged |
 | T-E2E-9 | `rm` with a wrong confirmation; `export` or `dump` typed | Nothing deleted; unknown command |
 | T-E2E-10 | `import` from a valid pipe, an invalid pipe, and a TTY stdin | Merge; precise refusal; refusal |
 | T-E2E-11 | `passwd`, then reopen with the new password | Opens; old password fails |
@@ -779,17 +810,23 @@ Targets: T-FUZZ-1 header parser; T-FUZZ-2 body parser; T-FUZZ-3 full open with `
 
 | ID | Gate | Pass criterion |
 | --- | --- | --- |
-| T-ENG-1 | `cargo fmt --check`; `cargo clippy --all-targets -D warnings` with the `clippy::pedantic` subset listed in `clippy.toml` | Clean |
-| T-ENG-2 | Script: `unsafe` appears only in `sys.rs`, `secmem.rs`, `alloc.rs`; each `unsafe` block is preceded by `// SAFETY:` | Clean |
-| T-ENG-3 | Script: the `use crate::` graph respects the layering of Section 4; no `static mut`; no global state except the allocator | Clean |
-| T-ENG-4 | `clippy.toml` `disallowed-methods` and `disallowed-macros`: std stdio and print macros (except in `term`), `std::process::Command`, `rand::thread_rng`, `std::fs::write`, `File::create`, `OpenOptions::open`, `fs::copy`, `fs::rename`, and `fs::hard_link` outside `store`; and only `store` calls the `sys` file primitives (`open_at`, `rename_at`, `link_at`, `unlink_at`) | Clean |
+| T-ENG-1 | `cargo fmt --check`; `cargo clippy --all-targets -D warnings` with the whole `clippy::pedantic` group and the Section 15.1 deny list, set by crate attributes in `lib.rs` and `main.rs` (`clippy.toml` cannot set lint levels). A pedantic lint may be allowed only at item level, with a reason | Clean |
+| T-ENG-2 | Script: `unsafe` appears only in `sys.rs`, `secmem.rs`, `alloc.rs`; every `unsafe` token (blocks, `unsafe impl`, `unsafe fn`) is directly preceded by, or on the same line as, a `// SAFETY:` comment; an `unsafe fn` or `unsafe trait` may have a `# Safety` doc section instead | Clean |
+| T-ENG-3 | Script: every `crate::` path respects the layering of Section 4; the only `static` items are the `#[global_allocator]` and atomics (the signal flag); no `static mut`, `thread_local!`, `OnceLock`, `OnceCell`, `LazyLock`, `LazyCell`, or other global state | Clean |
+| T-ENG-4 | `clippy.toml` `disallowed-methods` and `disallowed-macros`: std stdio and print macros (except in `term`), `std::process::Command`, `rand::thread_rng` and `rand::rng`, `std::fs::write`, `File::create`, `File::create_new`, `OpenOptions::open`, `fs::copy`, `fs::rename`, and `fs::hard_link` outside `store`; and only `store` calls the `sys` file primitives (`open_at`, `rename_at`, `link_at`, `unlink_at`). The only exemptions are item-level allows in `term.rs` (stdio) and `store.rs` (file creation), which `tests/eng.rs` checks | Clean |
 | T-ENG-5 | `static_assertions`: `SecretSlot` and `SecureArena` are not `Clone`, `Copy`, `Display`, or `Send` | Compiles |
 | T-ENG-6 | `loc_budget.py` produces the line-count table (report only): production lines per module group and in total, counted with `tokei` | Table produced (also in the CI job summary). Its `--self-test` shows exit 0 for counts far above any former cap, and non-zero without `tokei`, on unparsable `tokei` output, or for a source file in no group |
 | T-ENG-7 | Release artefact contains neither `PWV_MEMTEST` nor `PWV_TESTKDF` marker strings | Absent |
-| T-SAN-1 | Full test suite under AddressSanitizer (nightly) | Clean |
-| T-SAN-2 | Miri on `format`, `gen`, and `vault`, using a heap-backed arena backend selected under `cfg(miri)` | Clean |
-| T-MUT-1 | `cargo-mutants` on `format`, `crypto`, `gen`, `store`, `vault` | 0 surviving mutants, or each one justified in `DESIGN_NOTES.md` |
+| T-SAN-1 | Full test suite under AddressSanitizer and LeakSanitizer (nightly) | Clean |
+| T-SAN-2 | Miri on `format`, `crypto`, `gen`, and `vault`, using a heap-backed arena backend selected under `cfg(miri)` | Clean |
+| T-MUT-1 | `cargo-mutants` on `format`, `crypto`, `gen`, `store`, `vault` | 0 surviving mutants, or each one justified under "Surviving mutants" in `EXCEPTIONS.md` |
 | T-COV-1 – T-COV-6 | `cargo-llvm-cov`; defined in Section 14.13 | As in Section 14.13 |
+
+**Miri (T-SAN-2).** Miri interprets every instruction, so tests that cannot finish in an interpreter are reduced under `cfg(miri)` only, and natively nothing changes. Property tests run fewer cases (T-FMT-1: 8; T-VAULT-1: 2, from the fixed seeds 1 and 2, without the large prefill and without file I/O). The 16 MiB body, the model's 10,000-entry and capacity sweeps, the every-offset truncation sweeps, file I/O, child processes, T-CRY-1, -3, -5, T-GEN-3, and T-GEN-6 run natively only. Float results may differ by 1e-9 bits under Miri, which adds deliberate error to inexact float operations; natively they are compared exactly. CI runs one job per suite, and one per slow test. T-VAULT-1's seed-1 case is split across jobs by `PWV_T_VAULT_1_PART`, either `j/n` or a segment range `a..b` (`a..` up to the end; a segment is 10 operations): each part applies the earlier operations to the reference model alone, starts from the file the full run would reopen there, and checks its own segments fully. `t_vault_1_ci_ranges_cover_every_segment_once` checks that the ranges in `ci.yml` cover every segment exactly once.
+
+**AddressSanitizer (T-SAN-1).** The four debug configurations of `test` run under ASan with LeakSanitizer on, `handle_segv=0` (T-MEM-2 and T-MEM-5 need a real SIGSEGV), and reports written to files, since a PTY child's report would otherwise go unseen. `tests/mem.rs` is left out: its scanner reads every mapping, and ASan's shadow is a reserved mapping of terabytes; T-MEM-4 runs in `e2e`. Any report fails the job, except one named false report: a file holding exactly the two lines of LeakSanitizer's ptrace self-test whose `waitpid` was interrupted by a signal (pwv's handlers have no `SA_RESTART`), ending "Child exited with signal 42". No suppression switches a check off.
+
+**Mutation testing (T-MUT-1).** One job per module and shard, in three passes: the shard's mutants against the module's own tests (default features); every survivor against the full suite (default features); those still missed against the full suite with `memtest,testkdf`, which compiles the feature-gated code. A weaker first pass can only add survivors, which the full suite then judges. A mutant that times out in the last pass counts as caught (it hangs the suite, which any run notices). Lints are capped (`--cap-lints true`), so that the crate's `deny` lints do not make mutants unviable.
 
 ### 14.12 Supply chain, reproducibility, performance, predecessor import
 
@@ -797,7 +834,7 @@ Targets: T-FUZZ-1 header parser; T-FUZZ-2 body parser; T-FUZZ-3 full open with `
 | --- | --- | --- |
 | T-SUPPLY-1 | `cargo deny check` (advisories; license allow-list MIT, Apache-2.0, BSD-2/3, ISC, Unicode, Zlib; bans duplicate major versions) and `cargo audit` | Clean |
 | T-REPRO-1 | Two clean `--locked` release builds with fixed `SOURCE_DATE_EPOCH` and `--remap-path-prefix` | Bit-identical binaries |
-| T-PERF-1 | Unlock at default parameters on the CI reference runner; save of 1,000 entries excluding `fsync`; allocator overhead versus `System` | ≤ 3 s; ≤ 50 ms; ≤ 5 % on the test suite's wall time |
+| T-PERF-1 | Unlock at default parameters on the CI reference runner; save of 1,000 entries excluding `fsync` (measured on tmpfs, where `fsync` costs nearly nothing); allocator overhead versus `System`, measured in process on a representative workload (a 1,000-entry model serialised, encrypted, decrypted, and parsed), `System` against `ZeroizingAlloc::new(false)`, medians of several runs, release build | ≤ 3 s; ≤ 50 ms; ≤ 5 % |
 | T-MIG-1 | Project-specific importer (Section 12.1): a fixture written by the predecessor program, piped into `pwv import` | Expected model, warnings, and refusals |
 | T-MIG-2 | Project-specific importer: input that would execute code if deserialised unsafely | Importer aborts; no code runs |
 | T-MIG-3 | Project-specific importer: standard output is a TTY or a regular file | Refuses |
@@ -822,20 +859,22 @@ Runs in the same job are merged by `cargo-llvm-cov` itself, which is exact. If t
 
 - Miri, sanitizers, fuzzing, mutation testing, and `durability` (5,000 iterations).
 - Release-profile runs. Coverage is measured in the dev profile; T-MEM-5 and T-ENG-7 verify the release-only behaviour.
-- Processes that end by SIGKILL or SIGSEGV. They write no coverage data; this is expected.
+- Processes that end by SIGKILL or SIGSEGV. They write no coverage data; this is expected. The exception is T-MEM-2's probe children: under `cfg(coverage)` they write their profile from a one-shot SIGSEGV handler and then die by the signal as before, so that the guard-page write counts for T-COV-3.
+
+A profile that cannot be read (a process killed while it wrote its profile at exit) is set aside and counted in the report; this can only lower the measured coverage. A line counts if it is a production line and LLVM instruments it. In the gates, "module" means source file.
 
 **Determinism.** The coverage job fixes every property-test seed (`PROPTEST_RNG_SEED`) and the number of cases, so repeated runs on the same commit give identical figures.
 
 | ID | Measure | Pass criterion |
 | --- | --- | --- |
 | T-COV-1 | Line coverage of production code, merged over all included runs | ≥ 95 % in each of `format`, `crypto`, `gen`, `store`, `vault`; ≥ 85 % overall |
-| T-COV-2 | Function coverage | 100 % of production functions in the five modules above; any exception listed in `DESIGN_NOTES.md` |
+| T-COV-2 | Function coverage | 100 % of production functions in the five modules above; any exception listed under "Coverage exceptions" in `EXCEPTIONS.md` |
 | T-COV-3 | `unsafe` blocks (rule 6, mechanised) | Every `unsafe` block found by T-ENG-2 is fully covered natively, except blocks compiled only under `cfg(miri)`, which are listed |
-| T-COV-4 | No regression | No module's line or region coverage falls more than 0.5 percentage points below the committed baseline `coverage/baseline.json`. Raising or lowering the baseline is a deliberate commit with a dated `DESIGN_NOTES.md` entry |
+| T-COV-4 | No regression | No module's line or region coverage falls more than 0.5 percentage points below the committed baseline `coverage/baseline.json`. Raising or lowering the baseline is a deliberate commit whose pull request states the reason |
 | T-COV-5 | Branch coverage (nightly) | Reported per module. M9 records the first measurement as the baseline; after that, T-COV-4's no-regression rule applies to branches as well |
 | T-COV-6 | Fuzz corpus coverage (`cargo fuzz coverage`, in `fuzz-long`) | Region coverage of `format` and `vault` per fuzz target, reported. A drop of more than 2 percentage points between nightly runs is flagged, since it suggests a lost corpus. Report-only |
 
-**Uncovered code.** The report lists every uncovered production line in the five gated modules by `file:line`. Before the M9 gate, each one is either covered or justified in a "Coverage exceptions" table in `DESIGN_NOTES.md`, dated, with the reason. A typical reason is a defensive check that cannot fail after validation. This is the same mechanism T-MUT-1 uses for surviving mutants.
+**Uncovered code.** The report lists every uncovered production line in the five gated modules by `file:line`. Each one is either covered or justified under "Coverage exceptions" in `EXCEPTIONS.md`, dated, with the reason; a justified line still counts as uncovered in the percentages. A typical reason is a defensive check that cannot fail after validation. This is the same mechanism T-MUT-1 uses for surviving mutants.
 
 **Report.** The `coverage-report` job runs after all coverage runs. It writes into the GitHub job summary:
 
@@ -850,6 +889,12 @@ It uploads HTML, LCOV, and JSON reports as artefacts, kept for 30 days. Coverage
 **Badges.** On runs on `main` (pushes, the nightly schedule, and manual runs; never pull requests), `coverage-report` renders SVG badges for overall line coverage (T-COV-1) and for the number of Section 14 test IDs passing, and pushes them to an orphan `badges` branch, which holds only those files. The test-ID badge comes from full runs only (nightly or manual); T-MUT-1 is taken from the latest weekly `mutants` run if it finished within eight days. It is the only job of the CI workflow with `contents: write`; the other job that has it is the release workflow's `publish` (Section 15.3). `README.md` references the badges, together with GitHub's CI status badge. CI never commits to `main` or edits `README.md`. No coverage data is sent to third-party services.
 
 **When it is introduced.** The coverage jobs, the report, and the badges are added at M9 and gate from then on.
+
+### 14.14 Documentation
+
+| ID | Test | Pass criterion |
+| --- | --- | --- |
+| T-DOC-1 | Scan of every file in the repository, except `.git`, build output (`target`), and Python bytecode caches | No file names the decision log that `CHANGELOG.md`, `EXCEPTIONS.md`, and this document replaced, in any spelling; `CHANGELOG.md` has an `[Unreleased]` section or one for the current version; the stale top-level copies of `DEVELOPMENT.md`, `FORMAT.md`, and `THREAT_MODEL.md` do not exist |
 
 ## 15. Engineering practices, tooling, CI
 
@@ -871,7 +916,8 @@ The build is pinned, locked, and reproducible, and CI runs every gate of Section
 
 ### 15.2 Error handling and style
 
-- One `enum Error` per module. The top-level `Error` maps each variant to an exit code and a fixed message. No `anyhow` or `thiserror` is needed; a manual `Display` keeps the dependency budget.
+- One `enum Error` per module, each variant with a fixed `message()` (no `Display`, so no error text is ever formatted from content). `cli` maps each variant to an exit code and its message. No `anyhow` or `thiserror` is needed.
+- Types that can reach vault content (the parser's entry and field views, the body writer) implement no `Debug`.
 - No `unwrap` or `expect` outside tests. Arithmetic on lengths uses `checked_*`. Integer casts use `try_from`.
 - Commands are table-driven: one `const COMMANDS: &[CommandSpec]` holds the name, argument arity, handler, and help text. Help output and the parser derive from that table, so they cannot drift apart.
 - Every public function has a doc comment stating its preconditions and, where relevant, its secret-handling contract ("borrows the DEK; never copies it").
@@ -913,7 +959,8 @@ The build is pinned, locked, and reproducible, and CI runs every gate of Section
 | `docs/THREAT_MODEL.md` | Section 2 and Section 18 verbatim and maintained |
 | `docs/FORMAT.md` | Section 7, normative, with hexdumps of one golden vector annotated field by field |
 | `docs/DEVELOPMENT.md` | Every check, the CI workflows, and the release procedure |
-| `docs/DESIGN_NOTES.md` | Every deviation, dependency justification, coverage exception, and surviving-mutant justification, each dated |
+| `docs/EXCEPTIONS.md` | The standing exceptions, in their current state: surviving mutants, coverage exceptions, heap copies (rule 5), dependency exceptions (rule 3) |
+| `CHANGELOG.md` | User-visible changes per version, in Keep a Changelog form: an `[Unreleased]` section, then one per published release |
 | `SECURITY.md` | How to report vulnerabilities; supported versions |
 
 ### 15.5 Review checklist (attach to every pull request)
@@ -948,25 +995,25 @@ The initial implementation proceeded through ten strictly sequential milestones,
 9. **M8: Verification of Invariant M, and the predecessor importer.** Canary-scan harness; the project-specific importer of Section 12.1 plus fixtures.
    - Gate: T-MEM-4, T-MIG-1 – T-MIG-3, T-E2E-10.
 10. **M9: Hardening and release readiness.** Long fuzzing, sanitizers, mutation testing, coverage with its report and README badges (Section 14.13), durability under LazyFS, reproducibility, performance, documentation complete, LOC audit.
-    - Gate: every test ID in Section 14 green; T-MUT-1, T-COV-1 – T-COV-5, T-REPRO-1, T-PERF-1, T-ENG-7, T-STORE-8; `README.md`, `THREAT_MODEL.md`, `FORMAT.md`, `DESIGN_NOTES.md`, and `SECURITY.md` complete; the Section 13 matrix verified line by line.
+    - Gate: every test ID in Section 14 green; T-MUT-1, T-COV-1 – T-COV-5, T-REPRO-1, T-PERF-1, T-ENG-7, T-STORE-8; `README.md`, `THREAT_MODEL.md`, `FORMAT.md`, and `SECURITY.md` complete; the Section 13 matrix verified line by line.
 
 **Definition of done for v1:** M9's gate passes on two consecutive nightly runs, and an independent review pass (Section 17, rule 12) reports no unresolved findings rated High or above.
 
 ## 17. Rules for contributors
 
-These rules take precedence over convenience. If a rule appears to block progress, stop and raise the conflict in an issue or pull request (and record the outcome in `DESIGN_NOTES.md`). Never silently work around a rule. `CONTRIBUTING.md` restates them with examples.
+These rules take precedence over convenience. If a rule appears to block progress, stop and raise the conflict in an issue or pull request, and record the outcome where it belongs: a changed rule or behaviour in this specification, an accepted exception in `EXCEPTIONS.md`. Never silently work around a rule. `CONTRIBUTING.md` restates them with examples.
 
 1. **Keep every gate green.** During the initial implementation this meant following the milestone order of Section 16; now it means that a change merges only when CI is green, and a nightly failure on `main` is fixed before further feature work.
 2. **Tests are immutable once written,** except to make them stricter. Never delete, weaken, `#[ignore]`, or widen the tolerance of a test to obtain a pass. Fix the code instead.
-3. **No new runtime dependency** beyond Section 3 without a dated justification in `DESIGN_NOTES.md`. That justification must state the alternative of writing 50 lines by hand, and why that was rejected.
+3. **No new runtime dependency** beyond Section 3 without a justification under "Dependency exceptions" in `EXCEPTIONS.md`. That justification must state the alternative of writing 50 lines by hand, and why that was rejected.
 4. **Verify every third-party API** against the pinned version's documentation or source before use; record the version in a code comment at the first use site. In particular, verify `argon2`'s `hash_password_into_with_memory`, `arboard`'s `SetExtLinux::exclude_from_history`, `chacha20poly1305`'s in-place detached APIs, and the `rustix` coverage of `prctl`, `madvise`, and `mlock`. Where `rustix` lacks a call, use `libc` inside `sys` only.
-5. **Secret-handling invariant.** No secret byte may be stored in a `String`, `Vec`, `Box`, array on the heap, or `static`. Secrets live only in arena slots and are passed as `&[u8]` or `&mut SecretSlot`. Any exception must be listed in `DESIGN_NOTES.md` and covered by T-MEM-4.
+5. **Secret-handling invariant.** No secret byte may be stored in a `String`, `Vec`, `Box`, array on the heap, or `static`. Secrets live only in arena slots and are passed as `&[u8]` or `&mut SecretSlot`. Any exception must be listed under "Heap copies" in `EXCEPTIONS.md` and covered by T-MEM-4.
 6. **`unsafe` discipline.** Only in `sys`, `secmem`, and `alloc`. Each block is minimal, has a `// SAFETY:` comment, and has at least one test that exercises it.
 7. **Simplicity.** Prefer deleting code to adding abstractions. No traits except `ByteSource` and the test-only fault hook. No generics beyond those required by dependencies. No macros except `include_str!` and test macros.
 8. **Errors** never contain secret bytes, entry names, field keys, field values, or file contents. Parsers report positions and constraint names only.
 9. **Never write plaintext to disk,** to a log, to stderr, or into a panic message, including during debugging. Use the `memtest` hooks, never print statements.
-10. **Specification precedence.** The spec wins over personal preferences. Where the spec is ambiguous, choose the more conservative option, document it in `DESIGN_NOTES.md`, and continue. Where the spec is wrong (for example, an API no longer exists), stop and report.
-11. **Report per change:** each pull request states what changed, the change in the LOC report, the tests added, and any deviation, explicitly.
+10. **Specification precedence.** The spec wins over personal preferences. Where the spec is ambiguous, choose the more conservative option, write it into this specification (or, if it explains one piece of code, into a comment there), and continue. Where the spec is wrong (for example, an API no longer exists), stop and report.
+11. **Report per change:** each pull request states what changed, the change in the LOC report, the tests added or changed (with the reason for each changed test), any deviation, and its `CHANGELOG.md` `[Unreleased]` lines, explicitly.
 12. **Independent review before declaring v1 done.** A fresh reviewer who did not write the code and has no access to the implementation history audits the code against Sections 2, 5, 7, 8, and 13. It must attempt to break Invariant M, the parsers, and the save protocol. Its findings are fixed or justified before release.
 
 ## 18. Residual risks and non-goals

@@ -13,7 +13,9 @@ unmaintained = "all"
 ignore = [
     # pin-utils 0.1.1 is unmaintained (archived upstream); no vulnerability.
     # Dev-only: expectrl 0.9.0 (latest; PTY test harness) -> nix 0.26.4.
-    # Not linked into the pwv binary. docs/DESIGN_NOTES.md 2026-11-10; revisit in M7.
+    # Not linked into the pwv binary; no fixed upgrade exists. Remove the
+    # ignore when the dependency goes (docs/EXCEPTIONS.md, "Dependency
+    # exceptions").
     { id = "RUSTSEC-2026-0441", reason = "dev-only via expectrl->nix; unmaintained, not vulnerable" },
 ]
 
@@ -40,13 +42,14 @@ unused-allowed-license = "allow"
 multiple-versions = "deny"
 wildcards = "deny"
 highlight = "all"
-# Every skip is justified, with a date, in docs/DESIGN_NOTES.md.
+# Every skip is justified in docs/EXCEPTIONS.md, "Dependency exceptions".
 skip = [
     # Transitive only, inside arboard's Wayland backend: petgraph 0.8.3 needs
     # hashbrown ^0.15, while indexmap >= 2.13 (forced graph-wide by the dev-only
-    # proptest -> bit-vec -> borsh chain) uses 0.17. See docs/DESIGN_NOTES.md,
-    # 2026-11-10. Remove when petgraph moves to hashbrown 0.17.
-    { crate = "hashbrown@0.15.5", reason = "petgraph 0.8.3 pin; docs/DESIGN_NOTES.md 2026-11-10" },
+    # proptest -> bit-vec -> borsh chain) uses 0.17. Pinning indexmap 2.11.4
+    # (the last release on hashbrown 0.15) fails: Cargo resolves one indexmap
+    # 2.x for the whole graph. Remove when petgraph moves to hashbrown 0.17.
+    { crate = "hashbrown@0.15.5", reason = "petgraph 0.8.3 needs hashbrown ^0.15; see docs/EXCEPTIONS.md" },
 ]
 
 [sources]

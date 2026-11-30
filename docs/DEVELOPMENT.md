@@ -1,9 +1,11 @@
 # Developing pwv
 
-pwv is specified in [`SPECIFICATION.md`](SPECIFICATION.md); design
-decisions and CI history are in [`DESIGN_NOTES.md`](DESIGN_NOTES.md), the
+pwv is specified in [`SPECIFICATION.md`](SPECIFICATION.md); the standing
+exceptions to its rules (surviving mutants, coverage exceptions, heap
+copies, dependency exceptions) are in [`EXCEPTIONS.md`](EXCEPTIONS.md), the
 file format in [`FORMAT.md`](FORMAT.md), the threat model in
-[`THREAT_MODEL.md`](THREAT_MODEL.md) (all in `docs/`). How to contribute:
+[`THREAT_MODEL.md`](THREAT_MODEL.md) (all in `docs/`). User-visible changes
+per version: [`CHANGELOG.md`](../CHANGELOG.md). How to contribute:
 [`CONTRIBUTING.md`](../CONTRIBUTING.md). Paths below are relative to the
 repository root. The toolchain is pinned in `rust-toolchain.toml`.
 
@@ -46,6 +48,7 @@ python3 -I scripts/test_ids.py --markdown # every Section 14 test ID and what pr
 PWV_PERF=1 cargo test --locked --release --test perf -- --test-threads=1   # T-PERF-1
 cargo test --locked --test eng t_cov_3    # T-COV-3's list of unsafe blocks
 python3 -I scripts/coverage_report.py --self-test   # the coverage report's own checks
+python3 -I scripts/mutants_check.py --self-test     # T-MUT-1's gate, and docs/EXCEPTIONS.md's table
 sh scripts/mutants.sh crypto 0/1 /tmp/mut           # T-MUT-1 for one module (slow)
 ```
 
@@ -58,7 +61,7 @@ CI only (they need tools a typical development machine lacks):
   `vault` and 85 % overall, every function of those five covered, every
   `unsafe` block fully covered, and no module more than 0.5 points below
   `coverage/baseline.json`. Uncovered lines must be covered or justified in
-  `docs/DESIGN_NOTES.md` ("Coverage exceptions"). The job summary of
+  `docs/EXCEPTIONS.md` ("Coverage exceptions"). The job summary of
   `coverage-report` shows the tables and every test ID's status.
 - **T-STORE-8**: `scripts/lazyfs.sh` builds and mounts LazyFS; then
   `PWV_REQUIRE_LAZYFS=1 PWV_LAZYFS_DIR=... PWV_LAZYFS_FIFO=... cargo test
@@ -71,10 +74,24 @@ CI only (they need tools a typical development machine lacks):
 | --- | --- | --- |
 | `ci.yml` | every pull request (a new push cancels the PR's older run) and every push to `main` | every job except the nightly ones; branches without a pull request get no CI (open a draft PR) |
 | `ci.yml` | nightly (04:17 UTC) and "Run workflow" | every job, including Miri, ASan, LazyFS, aarch64, branch coverage, long fuzzing, performance |
-| `mutants.yml` | weekly (Saturday 01:23 UTC) and "Run workflow" | T-MUT-1: 13 jobs, one per module shard; surviving mutants must be justified in `docs/DESIGN_NOTES.md` |
+| `mutants.yml` | weekly (Saturday 01:23 UTC) and "Run workflow" | T-MUT-1: 13 jobs, one per module shard; surviving mutants must be justified in `docs/EXCEPTIONS.md` |
 | `ci.yml`, job `ci-ok` | every run, last | passes only if every other job passed or was skipped (nightly-only jobs on pushes and pull requests); the one status check branch protection requires |
 | `release.yml` | pushing a `v*` tag | `gate` (the commit is on `main`, has a green full `ci.yml` run, and a green `mutants.yml` run tested the same `src/` and `tests/`), then `release-build.yml`, then `publish`: a draft GitHub release with the attested files, checked byte for byte, then published (immutable) and verified as a user would |
 | `release-build.yml` | only when `release.yml` calls it | checks the tag against `Cargo.toml`'s version, builds twice (T-REPRO-1), checks T-ENG-7 and hardening, attests the files, keeps them as the artefact `pwv-release-<tag>` |
+
+Every change runs the whole suite: there is deliberately no way to run
+only chosen jobs, so that an unintended regression anywhere surfaces.
+
+**Timeouts.** Each job's `timeout-minutes` is about 3x the slowest
+runtime measured for it on the pinned runner image (floor 10 minutes), so
+that a stall fails fast instead of running into GitHub's 360-minute job
+limit. Use the slowest measurement: the same Miri job has taken up to 1.9x
+longer in one run than in another on the same code. Where 3x does not fit
+under 360, the cap is 350 and the job's comment says so. Change a cap only
+together with a measured runtime, and keep the measurement in the job's
+comment. Miri's `--report-time` figures are not wall time (its clock is
+virtual, and parallel tests overlap): use them to rank tests, not to set
+caps.
 
 **Badges.** `coverage-report` renders two SVGs and force-pushes them to
 the orphan `badges` branch, only from runs on `main` that no fork can
@@ -84,6 +101,14 @@ test-ID badge counts the Section 14 IDs that passed in the latest full run
 (nightly or "Run workflow"); a push run keeps the previous one, because it
 skips the nightly gates. T-MUT-1 counts the latest completed
 `mutants.yml` run on `main`, if it finished within the last 8 days.
+The `badges` branch must stay outside every branch ruleset, because
+`coverage-report` force-pushes it.
+
+**CodeQL** runs in GitHub's default setup (no workflow file). Its
+"hard-coded cryptographic value" alerts on fixed keys, salts and nonces in
+`tests/` and `fuzz/` are intended (fixed inputs keep tests and crash
+reproductions deterministic) and are dismissed as "Used in tests"; an
+alert in `src/` is fixed in the code.
 
 ## Releasing
 
@@ -112,6 +137,8 @@ Below, `X` is the version without the `v` (for example `0.1.0`, or
    build. CI builds with `--locked`, so it fails if a lock file disagrees
    with `Cargo.toml`. (`cargo update -p pwv` does the same edit but needs
    the crate index; `--offline` fails on a machine that never built pwv.)
+   In `CHANGELOG.md`, rename `## [Unreleased]` to `## [X] - YYYY-MM-DD`
+   (the release date) and start a new, empty `## [Unreleased]` above it.
    For a real release (not a rehearsal), also update
    `SECURITY.md`'s "Supported versions". Commit, push, and wait for the
    push run to be green.
@@ -160,6 +187,13 @@ Below, `X` is the version without the `v` (for example `0.1.0`, or
    sha256sum -c SHA256SUMS
    ./pwv-X-x86_64-linux doctor
    ```
+
+Two known limits of the release workflows, kept by the owner's choice:
+`release-build.yml` is a reusable workflow in this repository, so the
+attestation's signer identity is that workflow, but it changes with the
+same commits as the code it builds (a separate repository would isolate it
+better); and third-party actions are pinned to major-version tags, not to
+commit SHAs.
 
 ### Rehearsal
 

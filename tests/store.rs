@@ -43,8 +43,8 @@ const PW: &str = "correct horse battery staple";
 /// another test's lock fd, so a just-closed session's `flock` can look held
 /// until the child drops its copy. `Command::spawn` does not wait for that:
 /// it returns once `exec` has replaced the child's memory, before the
-/// kernel runs close-on-exec (DESIGN_NOTES, M5: `open: InUse` in 3 of 12
-/// parallel local runs). [`SpawnLocked`] therefore has the child
+/// kernel runs close-on-exec (seen as `open: InUse` in 3 of 12 parallel
+/// local runs). [`SpawnLocked`] therefore has the child
 /// close its copies itself and report back before the write lock is
 /// released. The `pwv` binary never forks (Section 5.7), so this is a
 /// property of the test harness only.
@@ -697,8 +697,9 @@ fn kill_loop(f: &Fx, id: &str, lazy: Option<&LazyFs>) {
     let mut rng = Rng(seed);
     let (mut gen_now, mut none, mut some) = (1u64, 0usize, 0usize);
     // Kills between step 2's link and step 4's rename leave `.1` linked to
-    // the vault; five in a row once made every later save fail (DESIGN_NOTES,
-    // M4 CI round 1). Counted so the log shows that window was exercised.
+    // the vault; five in a row once made every later save fail (fixed by
+    // the unlink after each rotation rename, spec 8.3). Counted so the log
+    // shows that window was exercised.
     let (mut window, mut run, mut longest) = (0usize, 0usize, 0usize);
     for it in 0..iterations {
         let delay = Duration::from_micros(rng.next() % 50_001);
@@ -1459,7 +1460,7 @@ fn store_fsize_child() {
     unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
     // Only the soft limit is lowered, and it is restored afterwards: this
     // child's coverage profile, written at exit, would otherwise be cut at
-    // 4 KiB too (M9 CI round 3: the one corrupt profile in every run).
+    // 4 KiB too (it was the one corrupt profile in every coverage run).
     let old = rustix::process::getrlimit(rustix::process::Resource::Fsize);
     let limit = rustix::process::Rlimit {
         current: Some(4096),

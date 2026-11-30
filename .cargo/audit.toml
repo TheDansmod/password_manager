@@ -1,4 +1,5 @@
 # cargo-audit configuration (T-SUPPLY-1). Mirrors deny.toml's [advisories].
 [advisories]
-# pin-utils unmaintained; dev-only via expectrl -> nix. docs/DESIGN_NOTES.md 2026-11-10.
+# pin-utils unmaintained; dev-only via expectrl -> nix, not linked into the
+# pwv binary (docs/EXCEPTIONS.md, "Dependency exceptions").
 ignore = ["RUSTSEC-2026-0441"]

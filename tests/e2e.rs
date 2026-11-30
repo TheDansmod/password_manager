@@ -660,8 +660,8 @@ fn t_e2e_10_import_valid_invalid_and_tty() {
     let mut p = import(&home, &octal(&bytes), &[]);
     assert!(p.expect("(entry 0)"), "the refusal names the entry index");
     assert_eq!(p.exit_code(), Some(1));
-    // An empty pipe (the producer failed) is refused as before, and since
-    // M8 before the master password is asked (DESIGN_NOTES, M8).
+    // An empty pipe (the producer failed) is refused before the master
+    // password is asked (spec 12.2 step 2: read the pipe, then unlock).
     let mut p = Pty::spawn_piped("printf ''", home.command(&["import", "--from-stdin"]));
     assert!(p.expect("import refused: "));
     assert_eq!(p.exit_code(), Some(1));
@@ -1198,7 +1198,7 @@ fn doctor_reports_every_check_and_exits_0_or_1() {
 
 /// A child that writes without end is killed and fails its test at
 /// `SCREEN_CAP`, with a fixed message; the capture must not grow until
-/// the machine is out of memory (DESIGN_NOTES, M7 CI round 1).
+/// the machine is out of memory (which could take a CI runner down).
 #[test]
 #[should_panic(expected = "more than SCREEN_CAP bytes")]
 fn harness_stops_a_child_that_floods_the_terminal() {
