@@ -55,9 +55,9 @@ profiles=$(wc -l < "$out/profiles.txt")
 echo "profiles written: $profiles"
 
 # A process killed while it writes its profile (at exit) leaves a truncated
-# file, and one unreadable profile fails the whole merge. In M9 CI round 2
-# every run's first `report` failed after all tests had passed: one of 219
-# profiles had a corrupt header ("no profile can be merged"). Each profile
+# file, and one unreadable profile fails the whole merge (`llvm-profdata
+# merge`: "no profile can be merged", for one corrupt header among about
+# 200 profiles, after every test had passed). Each profile
 # is checked with llvm-profdata, and unreadable ones are set aside and
 # listed with llvm-profdata's first error line (file names hold only a pid
 # and a binary signature). Dropping one has
@@ -101,7 +101,7 @@ EOF
 
 # Errors of `report` also go to report.log, which the artefact keeps.
 # `report` takes no build options (`--features` and `--no-default-features`
-# are rejected: M9 CI round 3); it reads the profiles and binaries this run
+# are rejected); it reads the profiles and binaries this run
 # left in the target directory, which `clean` emptied first.
 report() {
   if ! cargo llvm-cov report "$@" 2>> "$out/report.log"; then

@@ -22,8 +22,10 @@ ASAN_OPTIONS=quarantine_size_mb=32 cargo +nightly fuzz run fuzz_body /tmp/corpus
 ```
 
 `quarantine_size_mb=32`: ASan's default 256 MiB quarantine of freed blocks
-counts towards `-rss_limit_mb=256` and trips it without any leak
-(docs/DESIGN_NOTES.md, 2026-11-11). The scratch corpus comes first, so new units do not land in the committed
+counts towards `-rss_limit_mb=256` and trips it without any leak (a target
+that allocates per input, such as `fuzz_body`, reaches it); `-malloc_limit_mb=64`
+still enforces "no allocation above 64 MiB". The scratch corpus comes first,
+so new units do not land in the committed
 corpus. On stable Rust, add `-s none` (no AddressSanitizer).
 
 `corpus/<target>/seed-*` are generated and checked by

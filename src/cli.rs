@@ -812,9 +812,10 @@ struct Options {
     no_color: bool,
 }
 
-/// Default clipboard timeout in seconds. The specification says 20; the
-/// owner chose 10 on 2026-11-15, because the copied value also lives on
-/// the unlocked heap inside `arboard` for that long (`DESIGN_NOTES`).
+/// Default clipboard timeout in seconds (spec 9.1): 10 rather than a
+/// longer default, because the copied value also lives on the unlocked
+/// heap inside `arboard` for that long (`docs/EXCEPTIONS.md`, "Heap
+/// copies").
 pub const DEFAULT_CLIP_TIMEOUT: u64 = 10;
 
 /// Parses the global flags that precede the command. Returns the options

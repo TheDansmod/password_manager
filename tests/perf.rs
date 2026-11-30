@@ -2,8 +2,8 @@
 //! save of 1,000 entries, excluding `fsync`, <= 50 ms; allocator overhead
 //! versus `System` <= 5 %.
 //!
-//! Owner decisions (2026-11-16, DESIGN_NOTES "M9 decisions" item 4):
-//! "excluding fsync" is measured on tmpfs, where `fsync` costs nearly
+//! As spec 14.12 defines it (owner decision, 2026-11-16): "excluding
+//! fsync" is measured on tmpfs, where `fsync` costs nearly
 //! nothing, with no production code added; the allocator overhead is an
 //! in-process benchmark of a representative workload run twice, `System`
 //! versus `ZeroizingAlloc::new(false)`, median of several runs; nightly, on

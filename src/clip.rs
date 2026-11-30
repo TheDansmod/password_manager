@@ -3,10 +3,11 @@
 //! loop also enforces the idle timeout (same-layer modules may not use
 //! each other, so `clip` cannot wait on the terminal).
 //!
-//! Rule 5 exception (owner sign-off 2026-11-15, `DESIGN_NOTES`): arboard
-//! 3.7.0 copies the value to the heap and into its X11 server thread, and
-//! `get_text` returns a heap `String`. The zeroizing allocator wipes them
-//! when freed; the `Clip` slot holds the comparison copy.
+//! Rule 5 exception (owner sign-off 2026-11-15; `docs/EXCEPTIONS.md`,
+//! "Heap copies"): arboard 3.7.0 copies the value to the heap and into its
+//! X11 server thread, and `get_text` returns a heap `String`. The zeroizing
+//! allocator wipes them when freed; the `Clip` slot holds the comparison
+//! copy.
 
 use crate::crypto;
 use crate::secmem::SecretSlot;

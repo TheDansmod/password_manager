@@ -130,9 +130,9 @@ fn t_mem_5_core_limit_ptrace_mem_and_sigsegv() {
     use std::os::unix::fs::MetadataExt;
     use std::time::{Duration, Instant};
 
-    // Since M7 a bare `pwv` exits at once when no vault exists. `pwv init`
-    // waits at its first prompt, which gives a live, hardened process
-    // (DESIGN_NOTES, M7). The scratch home keeps the real one untouched.
+    // A bare `pwv` exits at once when no vault exists. `pwv init` waits at
+    // its first prompt, which gives a live, hardened process. The scratch
+    // home keeps the real one untouched.
     let home = common::pty::Home::new();
     let tmp = home.dir.path().join("cwd");
     let cmd = home.command(&["init"]);
@@ -231,7 +231,7 @@ fn t_mem_5_core_limit_ptrace_mem_and_sigsegv() {
         WaitStatus::Signaled(_, Signal::SIGSEGV, core) => {
             assert!(
                 !core,
-                "kernel reports a core dump was written (see DESIGN_NOTES.md, suid_dumpable)"
+                "kernel reports a core dump was written (spec 5.1 assumes fs.suid_dumpable = 0)"
             )
         }
         other => panic!("expected death by SIGSEGV, got {other:?}"),

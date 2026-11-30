@@ -8,6 +8,8 @@
 //!   atomics (signal flags).
 //! - T-ENG-4 (scope part): the clippy bans in `clippy.toml` may be locally
 //!   allowed only in `term.rs` (stdio) and `store.rs` (file creation).
+//! - T-DOC-1: the retired decision log is named nowhere in the repository,
+//!   `CHANGELOG.md` exists, and the documents the gates read exist.
 //!
 //! The checks are deliberately simple line scanners over comment-stripped
 //! source. Each checker has negative self-tests at the bottom of this file so
@@ -528,19 +530,28 @@ fn t_eng_4_file_primitives_only_in_store() {
 }
 
 /// Review finding R-01: the documents that code, scripts, and CI cite as
-/// authoritative exist, with the sections the gates read (coverage
-/// exceptions, surviving mutants) and the rule-5 exception list.
+/// authoritative exist. `docs/EXCEPTIONS.md` has each heading that a gate
+/// or a rule reads, as an exact line: `mutants_check.py` reads "Surviving
+/// mutants", `coverage_report.py --exceptions` reads "Coverage
+/// exceptions", rule 5 lists "Heap copies", rule 3 "Dependency exceptions".
 #[test]
 fn cited_documents_exist() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let notes = fs::read_to_string(root.join("docs/DESIGN_NOTES.md")).expect("DESIGN_NOTES");
-    for section in ["Coverage exceptions", "Surviving mutants", "Heap copies"] {
+    let exceptions = fs::read_to_string(root.join("docs/EXCEPTIONS.md")).expect("EXCEPTIONS");
+    for section in [
+        "Surviving mutants",
+        "Coverage exceptions",
+        "Heap copies",
+        "Dependency exceptions",
+    ] {
+        let heading = format!("## {section}");
         assert!(
-            notes.contains(&format!(" {section}")),
-            "DESIGN_NOTES: {section}"
+            exceptions.lines().any(|l| l == heading),
+            "docs/EXCEPTIONS.md: no heading line `{heading}`"
         );
     }
     for doc in [
+        "CHANGELOG.md",
         "docs/FORMAT.md",
         "docs/THREAT_MODEL.md",
         "docs/SPECIFICATION.md",
@@ -549,6 +560,97 @@ fn cited_documents_exist() {
         "SECURITY.md",
     ] {
         assert!(root.join(doc).is_file(), "{doc} is missing");
+    }
+}
+
+/// True if `text` names the retired decision log in any spelling: "design",
+/// then nothing or one space, `_` or `-`, then "notes", in any letter case.
+/// The two words are kept apart here so that this file does not match.
+fn names_retired_log(text: &[u8]) -> bool {
+    const FIRST: &[u8] = b"design";
+    const SECOND: &[u8] = b"notes";
+    let lower = text.to_ascii_lowercase();
+    lower.windows(FIRST.len()).enumerate().any(|(i, w)| {
+        let rest = lower.get(i + FIRST.len()..).unwrap_or_default();
+        w == FIRST
+            && (rest.starts_with(SECOND)
+                || (matches!(rest.first(), Some(b' ' | b'_' | b'-'))
+                    && rest.get(1..).is_some_and(|r| r.starts_with(SECOND))))
+    })
+}
+
+/// Every file under `dir`, recursively, except in `.git`, in build output
+/// (`target`), and in Python's bytecode caches (`__pycache__`, generated
+/// from the scripts and never committed). Symbolic links are not followed.
+fn repository_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())) {
+        let path = entry.expect("directory entry").path();
+        let kind = fs::symlink_metadata(&path).expect("metadata").file_type();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if kind.is_dir() && ![".git", "target", "__pycache__"].contains(&name) {
+            repository_files(&path, out);
+        } else if kind.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+/// T-DOC-1 (spec 14.14): no file in the repository names the
+/// retired decision log, whose content now lives in `docs/SPECIFICATION.md`,
+/// `docs/EXCEPTIONS.md`, `CHANGELOG.md`, and comments at the code;
+/// `CHANGELOG.md` has an `[Unreleased]` section or one for the current
+/// version; and the stale top-level copies of the `docs/` files are gone.
+#[test]
+fn t_doc_1_retired_log_gone_and_changelog_present() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    repository_files(root, &mut files);
+    // Positive control: the walk reaches the documents and the sources.
+    for must in [
+        "docs/SPECIFICATION.md",
+        "src/cli.rs",
+        "tests/eng.rs",
+        ".github/workflows/ci.yml",
+    ] {
+        assert!(files.contains(&root.join(must)), "walk missed {must}");
+    }
+    let naming: Vec<String> = files
+        .iter()
+        .filter(|p| names_retired_log(&fs::read(p).expect("read file")))
+        .map(|p| p.strip_prefix(root).unwrap_or(p).display().to_string())
+        .collect();
+    assert!(
+        naming.is_empty(),
+        "files naming the retired log: {naming:?}"
+    );
+
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md")).expect("CHANGELOG.md");
+    let current = format!("## [{}]", env!("CARGO_PKG_VERSION"));
+    assert!(
+        changelog
+            .lines()
+            .any(|l| l == "## [Unreleased]" || l.starts_with(&current)),
+        "CHANGELOG.md has neither `## [Unreleased]` nor `{current}`"
+    );
+
+    // The log itself, in `docs/` and at the top level, and the top-level
+    // copies the move to `docs/` left behind (the `docs/` versions are
+    // required by `cited_documents_exist`).
+    let log = format!("{}_{}.md", "DESIGN", "NOTES");
+    assert!(
+        !root.join("docs").join(&log).exists(),
+        "docs/{log} still exists"
+    );
+    for stale in [
+        log.as_str(),
+        "DEVELOPMENT.md",
+        "FORMAT.md",
+        "THREAT_MODEL.md",
+    ] {
+        assert!(!root.join(stale).exists(), "stale top-level copy {stale}");
     }
 }
 
@@ -631,6 +733,39 @@ fn t_mem_6_every_test_crate_installs_verifying_allocator() {
 }
 
 // ---- Self-tests: each checker must reject known-bad input. ----
+
+#[test]
+fn selftest_retired_log_matcher() {
+    // Joined at run time, so that this file itself does not match.
+    let j = |a: &str, sep: &str, b: &str| format!("{a}{sep}{b}");
+    for hit in [
+        j("see DESIGN", "_", "NOTES"),
+        j("docs/design", "_", "notes.md"),
+        j("Design", " ", "notes"),
+        j("the design", "-", "notes entry"),
+        j("Design", "", "Notes"),
+    ] {
+        assert!(names_retired_log(hit.as_bytes()), "missed: {hit}");
+    }
+    for miss in [
+        j("design", " ", "note"),
+        j("designs", " ", "notes"),
+        j("design", "  ", "notes"),
+        j("design", "\n", "notes"),
+        j("a design", "; ", "notes"),
+        String::new(),
+    ] {
+        assert!(!names_retired_log(miss.as_bytes()), "false hit: {miss:?}");
+    }
+    // Binary content is scanned too.
+    let binary = [
+        b"\x00\xff ".as_slice(),
+        j("DESIGN", "_", "NOTES").as_bytes(),
+        b"\x80",
+    ]
+    .concat();
+    assert!(names_retired_log(&binary));
+}
 
 #[test]
 fn selftest_unsafe_checker() {

@@ -737,8 +737,8 @@ enum Part {
     /// model of `t_vault_1_part` (M8).
     Of(usize, usize),
     /// `a..b`, or `a..` up to the last segment: an explicit segment range
-    /// (M9: CI's ranges come from measured Miri times, which the weight
-    /// model did not fit; DESIGN_NOTES, M8 CI round 2).
+    /// (CI's ranges come from measured Miri times per segment, which the
+    /// weight model of `Of` did not fit: later segments cost far more).
     Segments(usize, Option<usize>),
 }
 
@@ -770,7 +770,7 @@ fn t_vault_1_segments(segments: usize, part: Option<Part>) -> std::ops::Range<us
 }
 
 /// `PWV_T_VAULT_1_PART` (`j/n` or `a..b`): run only that part of every case
-/// (CI splits the long Miri case across jobs; DESIGN_NOTES, M8 and M9).
+/// (CI splits the long Miri case across jobs; spec 14.11, T-SAN-2).
 fn t_vault_1_part_env() -> Option<Part> {
     let v = std::env::var("PWV_T_VAULT_1_PART")
         .ok()
