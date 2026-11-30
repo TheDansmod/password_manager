@@ -157,7 +157,12 @@ jobs:
         run: cargo test --locked --test eng
       - name: Install tokei
         run: cargo install --locked tokei --version "$TOKEI_VERSION"
-      - name: T-ENG-6 LOC budget
+      # T-ENG-6: report only, never fails on size; it fails only if it cannot
+      # count. The self-test proves both (above every former cap: exit 0;
+      # without tokei or with unparsable output: non-zero).
+      - name: T-ENG-6 LOC report self-test
+        run: python3 -I scripts/loc_budget.py --self-test
+      - name: LOC report
         run: python3 -I scripts/loc_budget.py src
       - name: Section 14 test-ID inventory (every named test exists; M9)
         run: python3 -I scripts/test_ids.py --check

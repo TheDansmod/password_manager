@@ -16,7 +16,8 @@ cargo build --locked
 cargo fmt --all --check                                         # T-ENG-1
 cargo clippy --locked --all-targets --all-features -- -D warnings  # T-ENG-1, T-ENG-4
 cargo test --locked --test eng                                  # T-ENG-2, T-ENG-3, T-ENG-4
-python3 -I scripts/loc_budget.py src                            # T-ENG-6 (needs tokei)
+python3 -I scripts/loc_budget.py src                            # T-ENG-6 LOC report (needs tokei)
+python3 -I scripts/loc_budget.py --self-test                    # T-ENG-6 self-test (needs tokei)
 cargo deny --locked check && cargo audit --deny warnings        # T-SUPPLY-1
 cargo test --locked                       # T-MEM-1, T-MEM-6, T-ENG-5, ...
 cargo test --locked --features memtest    # T-MEM-2, T-MEM-3
