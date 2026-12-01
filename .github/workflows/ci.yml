@@ -188,21 +188,28 @@ jobs:
               t_store_9_read_only_sessions_do_not_write; do
             grep -Eq "^test (store::tests::)?$t \.\.\. ok$" store.txt || { echo "missing: $t"; exit 1; }
           done
-      - name: M5 gate by name (T-VAULT-1, T-VAULT-2; one line each in the log)
+      - name: M5 gate by name (T-VAULT-1 .. T-VAULT-5; one line each in the log)
         # The steps above already run these in every configuration; this
         # step lists each gate test by name and fails if one did not run.
         # Release (built by the step above), so the list costs about a minute.
         run: |
           cargo test --locked --release --test vault 2>&1 | tee vault.txt
+          cargo test --locked --release --lib vault::tests 2>&1 | tee -a vault.txt
           for t in t_vault_1_model_matches_reference \
               t_vault_1_parts_cover_every_segment_once \
               t_vault_1_ci_ranges_cover_every_segment_once \
               t_vault_2_collisions_leave_model_and_file_identical \
               t_vault_2_random_models \
+              t_vault_3_codes_follow_their_entries_and_fields \
+              failed_rewrites_leave_the_codes_unchanged \
+              codes_at_open_and_lookups \
+              t_vault_4_codes_run_out_cleanly \
+              fresh_codes_exhaust_the_scope_and_pick_is_bounded \
+              t_vault_5_fresh_codes_are_uniform \
               import_rejects_invalid_bodies_and_every_truncation \
               entry_at_on_truncations_and_every_offset \
               fuzz_import_corpus_seeds_are_committed; do
-            grep -Eq "^test $t \.\.\. ok$" vault.txt || { echo "missing: $t"; exit 1; }
+            grep -Eq "^test (vault::tests::)?$t \.\.\. ok$" vault.txt || { echo "missing: $t"; exit 1; }
           done
       - name: M6 gate by name (T-GEN-1 .. T-GEN-6; one line each in the log)
         # The steps above already run these in every configuration; this
@@ -260,7 +267,7 @@ jobs:
         run: sh scripts/release_build.sh "$RUNNER_TEMP/dist"
 
   e2e:
-    # M7 gate (spec 15.3): T-E2E-1 .. T-E2E-14 through a PTY (tests/e2e.rs),
+    # M7 gate (spec 15.3): T-E2E-1 .. T-E2E-17 through a PTY (tests/e2e.rs),
     # T-CLIP-1 .. T-CLIP-4 and the clipboard half of T-E2E-6 on X11
     # (tests/clip.rs, under xvfb-run, with xclip and a mock clipboard
     # manager built on x11rb), and the pure cli/term tests (tests/cli.rs).
@@ -345,6 +352,14 @@ jobs:
               t_e2e_13_removed_options_and_copy_without_a_field_are_refused \
               t_e2e_14_cp_and_cat_behave_like_copy_and_show \
               t_e2e_14_aliases_are_exactly_cp_cat_exit_and_lock \
+              t_e2e_15_ls_and_show_page_by_display_rows \
+              t_e2e_15_sigint_and_rejected_answers_at_the_pause \
+              t_e2e_15_help_and_doctor_are_paged \
+              t_e2e_15_page_accounting \
+              t_e2e_15_width_is_the_sanitized_character_count \
+              t_e2e_16_codes_select_entries_and_fields_in_a_session \
+              t_e2e_16_code_option_grammar t_e2e_16_selectors \
+              t_e2e_17_codes_are_session_only \
               t_cry_2_wrong_password_and_damage_look_the_same \
               t_store_5_rollback_warning_no_exits_3_yes_continues \
               t_store_9_read_only_commands_never_write \
@@ -354,6 +369,9 @@ jobs:
               x11::t_clip_4_the_clipboard_manager_receives_nothing_sensitive_at_exit \
               x11::t_e2e_6_idle_exit_clears_the_clipboard \
               x11::t_e2e_14_the_copy_message_names_the_key_and_the_entry \
+              x11::t_e2e_15_idle_exit_at_the_pause_clears_the_clipboard \
+              x11::t_e2e_15_the_clipboard_expires_during_the_pause \
+              x11::t_e2e_16_copy_by_code \
               tokenizer_and_parser_on_every_truncation tokenizer_properties \
               sanitize_every_unsafe_character sanitize_properties_and_truncation \
               fuzz_corpus_seeds_are_committed; do

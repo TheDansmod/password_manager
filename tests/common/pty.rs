@@ -4,7 +4,8 @@
 //! prints it: helpers return booleans and positions only (rule 9).
 //! expectrl 0.9.0 / ptyprocess 0.5.0, verified against the pinned sources:
 //! `Session::spawn(Command)`, `try_read` (non-blocking), `Write`,
-//! `get_process().status()`, `get_process_mut().signal()`.
+//! `get_process().status()`, `get_process_mut().signal()`. rustix 1.1.6:
+//! `termios::{tcsetwinsize, Winsize}`.
 
 pub use expectrl::process::unix::Signal;
 use expectrl::process::unix::WaitStatus;
@@ -53,6 +54,11 @@ impl Home {
 
     pub fn vault(&self) -> PathBuf {
         self.dir.path().join("data/pwv/vault.pwv")
+    }
+
+    /// Starts `pwv <args>` on a PTY of `rows` x `cols`.
+    pub fn spawn_sized<S: AsRef<OsStr>>(&self, args: &[S], rows: u16, cols: u16) -> Pty {
+        Pty::spawn_sized(self.command(args), rows, cols)
     }
 
     /// `pwv <args>` with this home, not started.
@@ -114,6 +120,27 @@ impl Pty {
             screen: Vec::new(),
             cursor: 0,
         }
+    }
+
+    /// [`Pty::spawn`] on a terminal of `rows` x `cols`, set (`stty`)
+    /// before the program starts, so that even a one-shot command sees it.
+    pub fn spawn_sized(cmd: Command, rows: u16, cols: u16) -> Pty {
+        Pty::spawn_shell(
+            &format!("stty rows {rows} cols {cols} && exec \"$0\" \"$@\""),
+            cmd,
+        )
+    }
+
+    /// Resizes the terminal (`TIOCSWINSZ` on the master), as a terminal
+    /// emulator does when its window changes.
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let size = rustix::termios::Winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        rustix::termios::tcsetwinsize(self.fd(), size).expect("TIOCSWINSZ");
     }
 
     /// Runs `<producer> | cmd` on a new PTY: stdin of `cmd` is a pipe,
@@ -203,9 +230,48 @@ impl Pty {
         }
     }
 
+    /// [`Pty::expect`] that returns the text between the cursor and
+    /// `needle`. May hold secrets: compare it, never print it.
+    pub fn upto(&mut self, needle: &str) -> Option<String> {
+        let from = self.cursor;
+        if !self.expect(needle) {
+            return None;
+        }
+        let to = self.cursor - needle.len();
+        Some(String::from_utf8_lossy(&self.screen[from..to]).into_owned())
+    }
+
+    /// Waits until one of `needles` appears after everything consumed so
+    /// far, and consumes through the earliest. Its index; `None` on
+    /// timeout or exit.
+    pub fn expect_any(&mut self, needles: &[&str]) -> Option<usize> {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let open = self.pump();
+            let found = needles
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| self.find(n).map(|p| (p, i, n.len())))
+                .min();
+            if let Some((p, i, len)) = found {
+                self.cursor = p + len;
+                return Some(i);
+            }
+            if !open || Instant::now() > deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Types `text`.
     pub fn send(&mut self, text: &str) {
-        self.session.write_all(text.as_bytes()).expect("write");
+        self.send_bytes(text.as_bytes());
+    }
+
+    /// Types `bytes`, which need not be UTF-8.
+    pub fn send_bytes(&mut self, bytes: &[u8]) {
+        self.session.write_all(bytes).expect("write");
         self.session.flush().expect("flush");
     }
 

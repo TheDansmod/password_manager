@@ -33,9 +33,11 @@ cargo test --locked --lib store           # T-STORE-2 (fault injection), T-STORE
 cargo test --locked --test store          # T-STORE-1, -3 .. -7, -9
 PWV_T_STORE_3_ITERATIONS=5000 cargo test --locked --release --test store -- --exact t_store_3_kill_loop
 PWV_FOREIGN_DIR=/mnt/vfat cargo test --locked --test store t_store_1_foreign_fs_real_mount
+cargo test --locked --test vault          # T-VAULT-1 .. T-VAULT-4
+cargo test --locked --lib vault           # T-VAULT-4, T-VAULT-5 (the session code table)
 cargo test --locked --test gen            # T-GEN-1 .. T-GEN-6
 cargo test --locked --test cli            # tokenizer, parsers, sanitize, strength, doctor
-cargo test --locked --test e2e            # T-E2E-1 .. T-E2E-14 through a PTY
+cargo test --locked --test e2e            # T-E2E-1 .. T-E2E-17 through a PTY
 PWV_REQUIRE_X11=1 xvfb-run -a cargo test --locked --test clip   # T-CLIP-1 .. T-CLIP-4 (needs xclip)
 cargo test --locked --test mig            # T-MIG-1 .. T-MIG-3 (legacy migration; real gpg in CI)
 cargo +nightly miri test --no-default-features --test format   # T-SAN-2 (format)
