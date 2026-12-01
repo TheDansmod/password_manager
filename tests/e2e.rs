@@ -1,5 +1,5 @@
 //! End-to-end tests through a PTY (spec Section 14.7): T-E2E-1 to
-//! T-E2E-13, plus the binary-level halves of T-CRY-2, T-STORE-5, and
+//! T-E2E-14, plus the binary-level halves of T-CRY-2, T-STORE-5, and
 //! T-STORE-9.
 //!
 //! The captured screen holds the test's canary secrets, so no assertion
@@ -1074,6 +1074,80 @@ fn t_e2e_13_removed_options_and_copy_without_a_field_are_refused() {
     let m = model(&home, PW);
     let shop = &m.iter().find(|e| e.0 == "shop").expect("shop").1;
     assert_eq!(shop, &vec![("user".into(), true, "bob".into())]);
+}
+
+// ------------------------------------------------------------ T-E2E-14
+
+/// What `line` printed in session `p`: the text between its echo and the
+/// next prompt. May hold content: compare it, never print it.
+fn output_of(p: &mut Pty, line: &str) -> String {
+    run(p, line);
+    p.between(&format!("{line}\r\n"), PROMPT)
+        .expect("command output")
+}
+
+/// What a one-shot `pwv <args>` printed after the master password, and
+/// its exit code. A copy that is waiting for Enter gets it.
+fn one_shot(home: &Home, args: &[&str]) -> (Vec<u8>, Option<i32>) {
+    let mut p = home.spawn(args);
+    assert!(p.answer("Master password: ", PW));
+    // With a clipboard, a one-shot copy waits for Enter; without one, it
+    // exits at once, and `expect` returns false when the process ends.
+    if (args[0] == "copy" || args[0] == "cp") && p.expect("(Enter to clear now).") {
+        p.send("\n");
+    }
+    let code = p.exit_code();
+    (p.tail_after("Master password: "), code)
+}
+
+/// T-E2E-14 (aliases): `cat` behaves exactly as `show`, and `cp` exactly
+/// as `copy`: the same output, errors, and exit codes, in a session and
+/// one-shot; `help` names both aliases.
+#[test]
+fn t_e2e_14_cp_and_cat_behave_like_copy_and_show() {
+    let home = seeded();
+    let mut p = open(&home);
+    for (alias, name, args) in [
+        ("cat", "show", "site"),
+        ("cat", "show", "missing"),
+        ("cat", "show", ""),
+        ("cat", "show", "site extra"),
+        ("cp", "copy", "site password"),
+        ("cp", "copy", "site nofield"),
+        ("cp", "copy", "missing password"),
+        ("cp", "copy", "site"),
+    ] {
+        let a = output_of(&mut p, format!("{alias} {args}").trim_end());
+        let b = output_of(&mut p, format!("{name} {args}").trim_end());
+        assert!(a == b, "`{alias} {args}` differs from `{name} {args}`");
+        assert!(!a.contains("unknown command"), "`{alias}` is not a command");
+    }
+    let shown = output_of(&mut p, "cat site");
+    assert!(
+        shown == "site\r\n  user\r\n  password\r\n",
+        "cat prints the keys"
+    );
+    assert_eq!(p.count("CANARY"), 0, "a value reached the terminal");
+    quit(p);
+    for (alias, name) in [
+        (&["cat", "site"][..], &["show", "site"][..]),
+        (&["cat", "missing"], &["show", "missing"]),
+        (&["cp", "site", "password"], &["copy", "site", "password"]),
+        (&["cp", "site", "nofield"], &["copy", "site", "nofield"]),
+    ] {
+        let (a, b) = (one_shot(&home, alias), one_shot(&home, name));
+        assert!(a == b, "one-shot `{}` differs from `{}`", alias[0], name[0]);
+        assert!(a.1.is_some(), "one-shot `{}` did not exit", alias[0]);
+    }
+    // Refused before any prompt, with the same message.
+    let mut p = home.spawn(&["cp", "site"]);
+    assert!(p.expect("pwv: missing argument"));
+    assert_eq!(p.exit_code(), Some(1));
+    assert!(!p.saw("Master password"));
+    let mut p = home.spawn(&["help"]);
+    assert!(p.expect("copy (cp) <name> <field>"));
+    assert_eq!(p.exit_code(), Some(0));
+    assert!(p.saw("show (cat) <name>"));
 }
 
 // ---------------------------------------- T-CRY-2, T-STORE-5, T-STORE-9

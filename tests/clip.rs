@@ -169,7 +169,7 @@ mod x11 {
         let home = seeded();
         let mut p = open(&home, &["--clip-timeout", "60"]);
         p.send("copy site password\n");
-        assert!(p.expect("Copied. Clearing in 60 s."));
+        assert!(p.expect("Copied \"password\" of \"site\". Clearing in 60 s."));
         assert!(p.expect(PROMPT));
         assert!(clipboard_is(SECRET), "the value is on the clipboard");
         let targets = xclip_out("TARGETS").expect("TARGETS");
@@ -188,6 +188,72 @@ mod x11 {
         assert!(clipboard_empty(), "cleared at exit");
     }
 
+    /// T-E2E-14 (the copy message): `copy` and `cp` say which field of
+    /// which entry was copied, with the stored spelling of the key; a name
+    /// and a key with bidirectional controls appear only as escapes (ESC
+    /// cannot be stored in either: the format refuses every control). In
+    /// one-shot mode the line ends with "(Enter to clear now)." `gen`
+    /// stores nothing and keeps "Copied.". Nothing is printed when the
+    /// copy fails.
+    #[test]
+    fn t_e2e_14_the_copy_message_names_the_key_and_the_entry() {
+        if !display() {
+            return;
+        }
+        let _x = turn();
+        let home = seeded();
+        let (evil, key) = ("ev\u{202e}il", "k\u{2066}ey");
+        let mut p = open(&home, &["--clip-timeout", "60"]);
+        p.send("copy site PASSWORD\n");
+        assert!(p.expect("Copied \"password\" of \"site\". Clearing in 60 s.\r\n"));
+        assert!(p.expect(PROMPT));
+        assert!(clipboard_is(SECRET), "the value is on the clipboard");
+        p.send("cp site password\n");
+        assert!(p.expect("Copied \"password\" of \"site\". Clearing in 60 s.\r\n"));
+        assert!(p.expect(PROMPT));
+        p.send(&format!("add {evil}\n"));
+        assert!(p.answer("Field key (. to finish): ", key));
+        assert!(p.answer("gen [options]? [hidden] ", ""));
+        assert!(p.answer("Value: ", "CANARY-clip-value-2"));
+        assert!(p.answer("Again: ", "CANARY-clip-value-2"));
+        assert!(p.answer("Field key (. to finish): ", "."));
+        assert!(p.expect(PROMPT));
+        p.send(&format!("copy {evil} {key}\n"));
+        assert!(p.expect("Copied \"k\\u{2066}ey\" of \"ev\\u{202e}il\". Clearing in 60 s.\r\n"));
+        assert!(p.expect(PROMPT));
+        assert!(clipboard_is("CANARY-clip-value-2"));
+        // A failed copy says nothing about copying.
+        let before = p.count("Copied");
+        p.send("copy site nofield\n");
+        assert!(p.expect("pwv: no such field"));
+        assert!(p.expect(PROMPT));
+        p.send("gen --len 12\n");
+        assert!(p.expect("Copied. Clearing in 60 s.\r\n"));
+        assert!(p.expect(PROMPT));
+        assert_eq!(p.count("Copied"), before + 1, "one message, for gen");
+        assert_eq!(p.count("CANARY"), 0, "a value reached the terminal");
+        p.send("quit\n");
+        assert_eq!(p.exit_code(), Some(0));
+        assert!(clipboard_empty(), "cleared at exit");
+        // One-shot: the arguments are not typed, so every raw bidi control
+        // on the screen would come from `pwv`: there is none.
+        let mut p = home.spawn(&["--clip-timeout", "60", "cp", evil, key]);
+        assert!(p.answer("Master password: ", PW));
+        assert!(p.expect(
+            "Copied \"k\\u{2066}ey\" of \"ev\\u{202e}il\". Clearing in 60 s (Enter to clear now).\r\n"
+        ));
+        assert_eq!(
+            p.count("\u{202e}") + p.count("\u{2066}"),
+            0,
+            "raw bidi control"
+        );
+        assert_eq!(p.count("CANARY"), 0, "a value reached the terminal");
+        assert!(clipboard_is("CANARY-clip-value-2"));
+        p.send("\n");
+        assert_eq!(p.exit_code(), Some(0));
+        assert!(clipboard_empty());
+    }
+
     #[test]
     fn t_clip_2_clipboard_is_cleared_after_the_timeout() {
         if !display() {
@@ -198,7 +264,7 @@ mod x11 {
         // In the session: the poll loop clears at the deadline.
         let mut p = open(&home, &["--clip-timeout", "5"]);
         p.send("copy site password\n");
-        assert!(p.expect("Copied. Clearing in 5 s."));
+        assert!(p.expect("Copied \"password\" of \"site\". Clearing in 5 s."));
         assert!(clipboard_is(SECRET));
         std::thread::sleep(Duration::from_secs(3));
         assert!(clipboard_is(SECRET), "cleared too early");
@@ -211,7 +277,7 @@ mod x11 {
         // One-shot: stays alive until the deadline, then clears and exits.
         let mut p = home.spawn(&["--clip-timeout", "5", "copy", "site", "password"]);
         assert!(p.answer("Master password: ", PW));
-        assert!(p.expect("Copied. Clearing in 5 s (Enter to clear now)."));
+        assert!(p.expect("Copied \"password\" of \"site\". Clearing in 5 s (Enter to clear now)."));
         assert!(clipboard_is(SECRET));
         assert!(
             p.alive_after(Duration::from_secs(3)),
@@ -242,7 +308,7 @@ mod x11 {
         let home = seeded();
         let mut p = open(&home, &["--clip-timeout", "5"]);
         p.send("copy site password\n");
-        assert!(p.expect("Copied. Clearing in 5 s."));
+        assert!(p.expect("Copied \"password\" of \"site\". Clearing in 5 s."));
         assert!(clipboard_is(SECRET));
         // Another client takes the clipboard before the timeout. `xclip
         // -i` keeps serving the selection in the background.
@@ -275,7 +341,7 @@ mod x11 {
         let home = seeded();
         let mut p = open(&home, &["--clip-timeout", "5"]);
         p.send("copy site password\n");
-        assert!(p.expect("Copied. Clearing in 5 s."));
+        assert!(p.expect("Copied \"password\" of \"site\". Clearing in 5 s."));
         assert!(clipboard_is(SECRET));
         let (stop, ready, lost) = (
             Arc::new(AtomicBool::new(false)),
@@ -325,7 +391,7 @@ mod x11 {
         let home = seeded();
         let mut p = open(&home, &["--clip-timeout", "300"]);
         p.send("copy site password\n");
-        assert!(p.expect("Copied. Clearing in 300 s."));
+        assert!(p.expect("Copied \"password\" of \"site\". Clearing in 300 s."));
         assert!(clipboard_is(SECRET));
         let mut other = Command::new("sh")
             .args([
@@ -584,7 +650,7 @@ mod x11 {
         let home = seeded();
         let mut p = open(&home, &["--clip-timeout", "300"]);
         p.send("copy site password\n");
-        assert!(p.expect("Copied. Clearing in 300 s."));
+        assert!(p.expect("Copied \"password\" of \"site\". Clearing in 300 s."));
         assert!(clipboard_is(SECRET), "the clipboard is ours at exit");
         p.send("quit\n");
         assert_eq!(p.exit_code(), Some(0));
@@ -618,7 +684,7 @@ mod x11 {
         let home = seeded();
         let mut p = open(&home, &["--idle-timeout", "30", "--clip-timeout", "300"]);
         p.send("copy site password\n");
-        assert!(p.expect("Copied. Clearing in 300 s."));
+        assert!(p.expect("Copied \"password\" of \"site\". Clearing in 300 s."));
         assert!(p.expect(PROMPT));
         assert!(clipboard_is(SECRET));
         assert!(p.alive_after(Duration::from_secs(25)), "exited early");
@@ -640,7 +706,7 @@ mod x11 {
         let home = seeded();
         let mut p = open(&home, &["--clip-timeout", "300"]);
         p.send("copy site password\n");
-        assert!(p.expect("Copied. Clearing in 300 s."));
+        assert!(p.expect("Copied \"password\" of \"site\". Clearing in 300 s."));
         assert!(clipboard_is(SECRET));
         p.signal(common::pty::Signal::SIGTERM);
         assert_eq!(p.exit_code(), Some(0));
@@ -659,7 +725,7 @@ mod x11 {
         let home = seeded();
         let mut p = open(&home, &["--clip-timeout", "300"]);
         p.send("copy site password\n");
-        assert!(p.expect("Copied. Clearing in 300 s."));
+        assert!(p.expect("Copied \"password\" of \"site\". Clearing in 300 s."));
         assert!(p.expect(PROMPT));
         assert!(clipboard_is(SECRET));
         p.send("__panic\n");

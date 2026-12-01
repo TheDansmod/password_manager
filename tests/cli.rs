@@ -244,6 +244,64 @@ fn command_table_has_the_seventeen_commands() {
     }
 }
 
+/// T-E2E-14 (table half): the only aliases are `cp` for `copy`, `cat`
+/// for `show`, and `exit` and `lock` for `quit`; `reveal` has none. An
+/// alias parses to its command's row, with the same arguments and errors,
+/// and each usage string names the aliases after the command.
+#[test]
+fn t_e2e_14_aliases_are_exactly_cp_cat_exit_and_lock() {
+    let aliases: Vec<(&str, &str)> = COMMANDS
+        .iter()
+        .flat_map(|c| c.names.iter().skip(1).map(|a| (*a, c.names[0])))
+        .collect();
+    assert_eq!(
+        aliases,
+        [
+            ("cat", "show"),
+            ("cp", "copy"),
+            ("exit", "quit"),
+            ("lock", "quit")
+        ]
+    );
+    for c in COMMANDS.iter().filter(|c| c.names.len() > 1) {
+        let head = format!("{} ({})", c.names[0], c.names[1..].join(", "));
+        assert!(
+            c.usage.starts_with(&head),
+            "{}: usage names the aliases",
+            c.names[0]
+        );
+    }
+    assert!(
+        COMMANDS
+            .iter()
+            .any(|c| c.usage == "copy (cp) <name> <field>")
+    );
+    assert!(COMMANDS.iter().any(|c| c.usage == "show (cat) <name>"));
+    for (alias, name) in [("cp", "copy"), ("cat", "show")] {
+        for args in ["", " a", " a b", " a b c", " -- --x y", " a --nope"] {
+            let (a, b) = (
+                parse(&format!("{alias}{args}")),
+                parse(&format!("{name}{args}")),
+            );
+            match (a, b) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.0, name, "{alias}{args}: the command's row");
+                    assert_eq!(a.1, b.1, "{alias}{args}: the same arguments");
+                }
+                (a, b) => assert_eq!(a.err(), b.err(), "{alias}{args}: the same error"),
+            }
+        }
+    }
+    // Case matters, and nothing else is an alias.
+    for absent in ["CP", "Cat", "rv", "rev", "r", "see", "cpy", "less", "more"] {
+        assert_eq!(
+            parse(absent).err(),
+            Some("unknown command; type `help` for the list"),
+            "{absent}"
+        );
+    }
+}
+
 #[test]
 fn command_parser_arity_for_every_command() {
     for c in COMMANDS {
