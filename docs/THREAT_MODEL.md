@@ -47,7 +47,7 @@ The following exposures remain after a correct implementation. Each is outside t
 
 ## Notes outside the specification (independent review, 2026-11-18)
 
-Not part of the verbatim Sections 2 and 18 above; see `DESIGN_NOTES.md`, entry "M9 independent review: findings and fixes".
+Not part of the verbatim Sections 2 and 18 above. They follow from findings of the independent review (spec Section 17, rule 12) and are specified in `SPECIFICATION.md` Sections 6.3, 9.2 and 10.2.
 
 - **Backups after a password change (A1).** `passwd` re-encrypts the vault under a new key, but the backups `.1` to `.5` stay encrypted under the old password until five more saves replace them. `passwd` says so; `passwd --purge-backups` deletes them once the new vault is durable. Copies of the vault made elsewhere (sync history, earlier theft) cannot be recalled by any program: after a suspected leak of the master password, change the stored secrets as well.
 - **Authentication timing.** A wrong password and a damaged payload now cost the same work (the payload tag is checked in both cases), so neither the error nor the time separates them.

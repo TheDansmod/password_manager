@@ -20,7 +20,7 @@ pub const PATIENCE: Duration = Duration::from_secs(30);
 /// The most output one child may produce. The tests print a few kilobytes;
 /// a child that writes without end is killed and fails its test here,
 /// instead of growing `screen` until the machine runs out of memory
-/// (DESIGN_NOTES, M7 CI round 1).
+/// (which could take a CI runner down).
 pub const SCREEN_CAP: usize = 4 << 20;
 
 /// The most one `pump` call reads, so that the callers' deadlines are

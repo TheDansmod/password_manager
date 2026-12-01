@@ -155,7 +155,7 @@ fn header_with(off: usize, patch: &[u8]) -> Vec<u8> {
 
 fn cases() -> ProptestConfig {
     // Miri (T-SAN-2) interprets every instruction; the case count is reduced
-    // there only. DESIGN_NOTES.md, 2026-11-10 (M2).
+    // there only (spec 14.11, T-SAN-2).
     let mut c = ProptestConfig::with_cases(if cfg!(miri) { 8 } else { 10_000 });
     if cfg!(miri) {
         c.failure_persistence = None;
@@ -340,7 +340,8 @@ fn t_fmt_2_body_length() {
         2 * BLOCK - 1,
         // A 16 MiB buffer is out of reach for Miri (the zeroizing allocator
         // wipes and verifies it byte by byte); the length check is O(1), so
-        // the small lengths exercise the same code. DESIGN_NOTES.md (M2).
+        // the small lengths exercise the same code. (Measured on CI: Miri
+        // handles about 20 KB of buffers in 144 s, so 16 MiB would take days.)
         if cfg!(miri) {
             3 * BLOCK - 1
         } else {
@@ -693,7 +694,7 @@ fn t_fmt_2_entry_count_0_max_max_plus_1() {
 }
 
 /// The largest body: exactly 16 MiB, with no padding at all.
-#[cfg(not(miri))] // 16 MiB is out of reach for Miri; DESIGN_NOTES.md (M2).
+#[cfg(not(miri))] // 16 MiB is out of reach for Miri (spec 14.11, T-SAN-2).
 #[test]
 fn t_fmt_2_body_len_max() {
     let target = MAX_PAYLOAD - BODY_PREFIX;

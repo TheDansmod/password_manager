@@ -1,76 +1,30 @@
-# CI for pwv (spec Section 15.3). M0: `lint`, `supply`. M1: `test`,
-# `coredump` (T-MEM-5's coredumpctl clause). M2: `fuzz-smoke`, `sanitizers`
-# (Miri on format), testkdf test build. M3: crypto and lifecycle tests in
-# `test`, `compat` (golden vaults checked by an independent implementation),
-# T-FUZZ-3 in `fuzz-smoke`, Miri on crypto and vault in `sanitizers`.
-# M4: storage tests in `test` (T-STORE-1 .. T-STORE-7, T-STORE-9; T-STORE-2
-# is a lib unit test), a vfat loop mount for T-STORE-1's foreign-filesystem
-# refusal, and `durability` (T-STORE-3 at 5,000 iterations; LazyFS for
-# T-STORE-8 joins it in M9).
-# M5: model tests in `test` (T-VAULT-1, T-VAULT-2, tests/vault.rs, every
-# configuration), T-FUZZ-6 (`fuzz_import`) in `fuzz-smoke`, Miri on the
-# model in `sanitizers`.
-# M6: generator tests in `test` (T-GEN-1 .. T-GEN-6, tests/gen.rs, every
-# configuration, plus an "M6 gate by name" step), Miri on `gen` in
-# `sanitizers` (eight jobs since M6 CI round 2), and the cfg(miri)
-# compile check of tests/gen.rs.
-# M7: `e2e` (T-E2E-1 .. T-E2E-12 on a PTY, T-CLIP-1 .. T-CLIP-4 under
-# `xvfb-run` with `xclip`, plus an "M7 gate by name" step), the pure
-# cli/term tests (tests/cli.rs) and the PTY tests in every `test`
-# configuration (there the clipboard tests return at once: no display),
-# and T-FUZZ-4 (`fuzz_tokenizer`), T-FUZZ-5 (`fuzz_sanitize`) in
-# `fuzz-smoke`. The `strength` feature and `zxcvbn` are gone (DESIGN_NOTES,
-# M7).
-# M8: in `e2e`, T-MEM-4 (tests/mem.rs, memtest build, canary scan through
-# /proc/<pid>/mem, under xvfb-run so the clipboard exception is exercised)
-# and T-MIG-1 .. T-MIG-3 plus T-E2E-10's real pipe (tests/mig.rs) with the
-# real gpg and a fixture written by the original encrypted_pw_mgr.py
-# (PWV_REQUIRE_GPG makes that mandatory), plus an "M8 gate by name" step.
-# In `test`, both files run in every configuration (mem.rs only does
-# something in memtest builds; mig.rs uses its stand-in gpg there).
-# M9 (round 1): pushes run everything except the nightly jobs (Miri
-# `sanitizers`, `sanitizers-asan` = T-SAN-1, `durability`, `test-arm64`),
-# which run nightly and on "Run workflow" (owner, 2026-11-16). New:
-# `release-check` (T-REPRO-1, T-ENG-7, link hardening; every push), the
-# tag-triggered release.yml / release-build.yml (attested artefacts),
-# `sanitizers-asan` (T-SAN-1), `test-arm64` (spec 15.3's aarch64 runner),
-# an "M1-M3 gate by name" step checked against `test`'s kept logs, and the
-# Section 14 inventory check in `lint` (scripts/test_ids.py).
-# M9 (round 2): `coverage` (spec 14.13: five instrumented configurations,
-# every push), `coverage-branch` (T-COV-5, nightly), `coverage-report`
-# (merge, T-COV-1 .. T-COV-5, the job summary, artefacts, and the badges
-# from runs on `main`: the only ci.yml job with `contents: write`), `fuzz-long`
-# (30 min per target, corpus kept, T-COV-6), `perf` (T-PERF-1, nightly),
-# and T-STORE-8 (LazyFS) in `durability`. T-MUT-1 is the weekly
-# workflow mutants.yml.
-# M9 (first full run on `main`, 2026-11-17): `sanitizers-asan` accepts one
-# named false report (LSan's ptrace self-test after an interrupted waitpid);
-# `durability` builds LazyFS under CMake 4 and pins its commit.
-# M9 (2026-11-18, owner): badges also from nightly and "Run workflow" runs
-# on `main` (test IDs from full runs only); T-MUT-1 from mutants.yml's
-# latest run.
-# Later the same day: push runs on `main` only, superseded PR runs
-# cancelled, and the `ci-ok` gate job for branch protection.
-# Runners are pinned to ubuntu-26.04 (moved from 24.04 on 2026-11-11 with
-# no functional change in the same round). Each job's timeout-minutes is
-# about 3x its runtime measured on ubuntu-26.04 (floor 10 min), so a stall
-# fails fast; raise a cap only together with a measured runtime. Caps were
-# last reset from the M6 CI round 3 and M7 CI round 1 timings, taking the
-# slower of the two for each job (two raised after M7 CI round 2, five
-# after M8 CI round 2): the same Miri job differed by up to 1.9x
-# between those rounds (DESIGN_NOTES, M7 CI round 1).
-# Exceptions near GitHub's 360 min job limit, where 3x does not fit, are
-# capped at 350 and say so in their comment.
+# CI for pwv. Spec Section 15.3 lists every job with its trigger and test
+# IDs. Pull requests and pushes to `main` run every job except the nightly
+# ones (`sanitizers` = Miri, `sanitizers-asan`, `test-arm64`, `durability`,
+# `perf`, `coverage-branch`, `fuzz-long`); the nightly schedule and "Run
+# workflow" run every job. `ci-ok` is the one status check that branch
+# protection requires. T-MUT-1 is the weekly workflow mutants.yml; release
+# files come from release.yml / release-build.yml only.
+#
+# Gate by name: the steps named "... gate by name" check that every listed
+# test printed an `ok` line, so a test that silently stopped running fails
+# CI; `scripts/test_ids.py --check` (in `lint`) lists any named test of a
+# Section 14 ID that no such step checks.
+#
+# Runners are pinned to ubuntu-26.04. Each job's timeout-minutes is about 3x
+# the slowest runtime measured for it on ubuntu-26.04 (floor 10 min), so a
+# stall fails fast; the slowest, because the same Miri job has taken up to
+# 1.9x longer in one run than in another on the same code. Raise a cap only
+# together with a measured runtime. Jobs where 3x does not fit under
+# GitHub's 360 min job limit are capped at 350 and say so in their comment.
 name: ci
 
-# M9 (owner, 2026-11-16): pushes and pull requests run every job except
-# the nightly ones; the nightly schedule and the manual "Run workflow"
-# button (workflow_dispatch) run every job. Nightly-only jobs carry
+# Nightly-only jobs carry
 # `if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}`.
 # The definition of done (spec 16) is two consecutive green nightly runs.
-# Owner, 2026-11-18: push runs only on `main` (a branch with a pull request
-# was tested twice: its push run and the PR's merge-commit run). Branches
-# get CI by opening a (draft) pull request; tags get `release.yml` only.
+# Push runs only on `main`: a branch with a pull request would otherwise be
+# tested twice (its push run and the PR's merge-commit run). Branches get
+# CI by opening a (draft) pull request; tags get `release.yml` only.
 on:
   push:
     branches: [main]
@@ -92,7 +46,8 @@ permissions:
 
 # `bash -eo pipefail`: GitHub's default for steps without a `shell` is
 # `bash -e`, under which `cargo test ... | tee log` takes the status of
-# `tee` and a failing test passes its step (M8 CI round 1, DESIGN_NOTES).
+# `tee` and a failing test passes its step (this once hid a failing test
+# that only a gate-by-name step noticed).
 defaults:
   run:
     shell: bash
@@ -121,7 +76,7 @@ env:
 jobs:
   lint:
     # T-ENG-1 .. T-ENG-6 (T-ENG-5 compiles with the test suite from M1 on).
-    # Measured 3m01 (M6 round 1).
+    # Measured 3m01.
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -166,9 +121,10 @@ jobs:
         run: python3 -I scripts/loc_budget.py src
       - name: Section 14 test-ID inventory (every named test exists; M9)
         run: python3 -I scripts/test_ids.py --check
-      - name: Coverage report and shared production-code rules self-tests (M9)
+      - name: Script self-tests (coverage report, mutants check against docs/EXCEPTIONS.md)
         run: |
           python3 -I scripts/coverage_report.py --self-test
+          python3 -I scripts/mutants_check.py --self-test
           for f in scripts/*.sh; do sh -n "$f"; done
 
   test:
@@ -183,16 +139,14 @@ jobs:
     # Needs RLIMIT_MEMLOCK >= 2 MiB (GitHub runners: 8 MiB) and a non-root user
     # for T-MEM-5's ptrace / /proc/<pid>/mem refusal and for the RLIMIT_MEMLOCK
     # = 0 child of the --require-locked-kdf test.
-    # Measured 48m00 (M6 round 1; M5 round 1 was 1h02m17; M6 round 3 was
-    # 25m38; M8 round 2 was 49m39; M9 round 1 was 1h00m08): T-VAULT-1 runs
-    # in all five configurations.
-    # M7 round 1: the runner was lost ("lost communication with the
-    # server") during the testkdf step, in tests/e2e.rs; the cause is not
-    # established (DESIGN_NOTES, M7 CI round 1). Since then the five
-    # configurations run under scripts/ci_guard.sh, which logs available
-    # memory and load once a minute and kills a test process that exhausts
-    # memory, so that a repeat leaves evidence in the log.
-    # M9: each configuration's output is kept in logs/ (an artefact, for
+    # Measured between 25m38 and 1h00m08 (T-VAULT-1 runs in all five
+    # configurations); cap 181 (3x the slowest).
+    # The five configurations run under scripts/ci_guard.sh, which logs
+    # available memory and load once a minute and kills a test process that
+    # exhausts memory: a runner was once lost ("lost communication with the
+    # server") in tests/e2e.rs with no cause found, and a repeat should leave
+    # evidence in the log.
+    # Each configuration's output is kept in logs/ (an artefact, for
     # the coverage report's test-ID table, spec 14.13 item 5), and the
     # IDs that no other step names are checked by name in those logs.
     runs-on: ubuntu-26.04
@@ -210,12 +164,12 @@ jobs:
         run: sh scripts/ci_guard.sh cargo test --locked --features testkdf 2>&1 | tee logs/testkdf.txt
       - name: Debug, memtest + testkdf (T-MEM-7 zero-before-munmap on a locked region)
         run: sh scripts/ci_guard.sh cargo test --locked --features memtest,testkdf 2>&1 | tee logs/memtest-testkdf.txt
-      - name: M1-M3 (and M9 T-COV-3) gate by name, from the logs above (M9; scripts/test_ids.py)
+      - name: M1-M3, T-COV-3 and T-DOC-1 gate by name, from the logs above (scripts/test_ids.py)
         # Every named test of these IDs must have an `ok` line in the five
         # configurations' logs and no `FAILED` line.
         run: >-
           python3 -I scripts/test_ids.py --require
-          T-KAT-1,T-KAT-2,T-COMPAT-1,T-FMT-1,T-FMT-2,T-FMT-3,T-FMT-4,T-CRY-1,T-CRY-2,T-CRY-3,T-CRY-4,T-CRY-5,T-CRY-6,T-MEM-1,T-MEM-2,T-MEM-3,T-MEM-5,T-MEM-6,T-MEM-7,T-FUZZ-3,T-ENG-2,T-ENG-3,T-ENG-4,T-COV-3
+          T-KAT-1,T-KAT-2,T-COMPAT-1,T-FMT-1,T-FMT-2,T-FMT-3,T-FMT-4,T-CRY-1,T-CRY-2,T-CRY-3,T-CRY-4,T-CRY-5,T-CRY-6,T-MEM-1,T-MEM-2,T-MEM-3,T-MEM-5,T-MEM-6,T-MEM-7,T-FUZZ-3,T-ENG-2,T-ENG-3,T-ENG-4,T-COV-3,T-DOC-1
           --logs logs/*.txt
       - name: M4 gate by name (T-STORE-1 .. T-STORE-7, T-STORE-9; one line each in the log)
         # The steps above already run these in every configuration; this
@@ -297,7 +251,7 @@ jobs:
     # and T-ENG-7 (no PWV_MEMTEST / PWV_TESTKDF in the artefact; positive
     # control on a memtest,testkdf build). scripts/release_build.sh is the
     # same script the tag-triggered release workflow runs.
-    # Measured 1m25 (M9 round 1); the 10 min floor applies.
+    # Measured 1m25; the 10 min floor applies.
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -312,11 +266,10 @@ jobs:
     # manager built on x11rb), and the pure cli/term tests (tests/cli.rs).
     # PWV_REQUIRE_X11 turns a missing display into a failure, so the
     # clipboard tests cannot pass vacuously. T-MEM-* stay in `test` and
-    # `coredump`. Measured 6m02 (M7 round 1).
-    # The test commands run under scripts/ci_guard.sh (see `test`).
-    # Measured 6m19 (M7 round 2). With M8's T-MEM-4 and T-MIG: 6m41
-    # (M8 round 2); 6m22 (M9 round 1). M9: the two logs are kept as the
-    # artefact `e2e-logs` for the coverage report's test-ID table.
+    # `coredump`. The test commands run under scripts/ci_guard.sh (see
+    # `test`). Measured between 6m02 and 6m41; cap 21. The two logs are
+    # kept as the artefact `e2e-logs` for the coverage report's test-ID
+    # table.
     runs-on: ubuntu-26.04
     timeout-minutes: 21
     env:
@@ -413,7 +366,7 @@ jobs:
   compat:
     # T-COMPAT-1, independent half: the golden vaults decrypt to the manifest
     # models with argon2-cffi + PyNaCl (libsodium), sharing no code with pwv.
-    # Measured 9 s (M6 round 1); the 10 min floor applies.
+    # Measured 9 s; the 10 min floor applies.
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -442,8 +395,7 @@ jobs:
     # T-FUZZ-5 (M7, sanitize): 60 s per target, ASan, on every push.
     # Invariants (Section 14.10): no panic, no allocation above 64 MiB,
     # no input slower than 1 s, round-trip identity (asserted in-target).
-    # Slowest target measured 2m37 (M6 round 1), 2m38 (M9 round 1); the
-    # 10 min floor applies.
+    # Slowest target measured 2m38; the 10 min floor applies.
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     env:
@@ -451,7 +403,7 @@ jobs:
       # x86_64), and libFuzzer's -rss_limit_mb counts them, so a target that
       # allocates per input (fuzz_body's output buffer) hits the 256 MiB limit
       # without any leak. Cap the quarantine; -malloc_limit_mb still enforces
-      # "no allocation above 64 MiB". docs/DESIGN_NOTES.md, 2026-11-11.
+      # "no allocation above 64 MiB".
       ASAN_OPTIONS: quarantine_size_mb=32:detect_leaks=1
     strategy:
       fail-fast: false
@@ -461,7 +413,7 @@ jobs:
           - { target: fuzz_body, features: "" }
           - { target: fuzz_open, features: "--features testkdf" }
           - { target: fuzz_import, features: "" }
-          # M7; measured 2m13 and 1m57 (M7 round 1).
+          # Measured 2m13 and 1m57.
           - { target: fuzz_tokenizer, features: "" }
           - { target: fuzz_sanitize, features: "" }
     steps:
@@ -498,54 +450,49 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: format # measured 15m45 (M9 nightly 1; 9m34 in M6 round 1)
+          - name: format # measured 15m45 (9m34 in another run)
             timeout: 48
             args: "--no-default-features --test format -- --skip t_fmt_2_entry_count"
-          - name: format-10000-entries # measured 11m58 (M6 round 3)
+          - name: format-10000-entries # measured 11m58
             timeout: 36
             args: "--no-default-features --test format -- --exact t_fmt_2_entry_count_0_max_max_plus_1"
-          - name: format-testkdf # measured 26m13 (M8 round 2; 20m16 in M7 round 1)
+          - name: format-testkdf # measured 26m13 (20m16 in another run)
             timeout: 79
             args: "--no-default-features --features testkdf --test format --"
           # Native runs cover the heavy sweeps (T-CRY-1, -3, -5), the 6 MiB
           # capacity case, file I/O, and child processes (Miri isolation).
-          - name: crypto-vault # measured 10m02 (M7 round 1)
+          - name: crypto-vault # measured 10m02
             timeout: 31
             args: >-
               --no-default-features --features testkdf --test crypto --
               t_kat_ normalize_ kdf_write_policy ct_eq_and_wrap lifecycle_
               t_cry_2_ t_cry_4_ t_cry_6_ unlock_rejects_
-          # M5 model, in four jobs. T-VAULT-1 runs 2 cases, without the
-          # ~120 KiB prefill and without file I/O (save and reopen go through
-          # the sealed file in memory). The 10,000-entry, capacity, and
-          # every-offset truncation sweeps run natively only.
-          # Round 1 ran all of the model tests in one job (115 min cap, hit).
-          # Round 2 ran them in three; `vault-model-t-vault-1` (both cases
-          # in one job) hit its 180 min cap. Since then: wipes and the
-          # allocator's zero check go a u64 at a time (an eighth of the
-          # interpreted stores), and T-VAULT-1's two cases run in two jobs,
-          # one case each (PROPTEST_CASES=1, fixed PROPTEST_RNG_SEED 1 and
-          # 2; seed 1 is 153 operations, seed 2 is 25), so --report-time
-          # gives a time per case (DESIGN_NOTES, M5 CI round 2).
-          - name: vault-model # measured 11m42 (M9 nightly 1; 11m35 in M8 round 2)
+          # The model tests, in several jobs (spec 14.11, T-SAN-2).
+          # T-VAULT-1 runs 2 cases, without the ~120 KiB prefill and without
+          # file I/O (save and reopen go through the sealed file in memory).
+          # The 10,000-entry, capacity, and every-offset truncation sweeps
+          # run natively only. Each T-VAULT-1 case has its own job or jobs
+          # (PROPTEST_CASES=1, fixed PROPTEST_RNG_SEED 1 and 2; seed 1 is 153
+          # operations, seed 2 is 25), so each gets its own wall time. Miri
+          # pays per interpreted store (about 0.2 ms per volatile byte), so
+          # wipes and the allocator's zero check go a u64 at a time.
+          - name: vault-model # measured 11m42 (11m35 in another run)
             timeout: 36
             args: >-
               --no-default-features --features testkdf --test vault --
               new_ set_replaces renames_to_self mv_reorders
               input_validation missing_entries import_merges import_suffix
               import_one_save seal_ error_messages
-          # Seed 1 (153 operations, 16 segments of 10) ran 5h09m44 to
-          # 5h32m29 in one job, against GitHub's 360 min limit. M8 ran it in
-          # four parts (46m30, 1h28m23, 3h03m16, 1h46m54 in M8 round 2).
-          # Since M9 the parts are explicit segment ranges chosen from those
-          # times (PWV_T_VAULT_1_PART=a..b; the last is open-ended): each
+          # Seed 1 (153 operations, 16 segments of 10) took 5h10 to 5h32 in
+          # one job, against GitHub's 360 min limit, so it runs in five
+          # parts: explicit segment ranges chosen from measured segment
+          # times (PWV_T_VAULT_1_PART=a..b; the last is open-ended). Each
           # part replays the earlier operations on the reference only and
           # starts from the file the full run would reopen there. Every
           # operation is checked in exactly one part, and all five are
           # needed: t_vault_1_ci_ranges_cover_every_segment_once reads the
-          # `part:` values below (DESIGN_NOTES, M8 CI round 1 and M9).
-          # Measured in M9 nightly 1: 1h55m40, 2h10m07, 1h13m16, 47m36,
-          # 1h20m44. Caps 3x (part 2: 350, the ceiling under GitHub's 360).
+          # `part:` values below. Measured 1h55m40, 2h10m07, 1h13m16,
+          # 47m36, 1h20m44. Caps 3x (part 2: 350, the ceiling under 360).
           - name: vault-model-t-vault-1-case-1-part-1
             timeout: 347
             seed: "1"
@@ -581,13 +528,13 @@ jobs:
             args: >-
               --no-default-features --features testkdf --test vault --
               --exact t_vault_1_model_matches_reference
-          - name: vault-model-t-vault-1-case-2 # measured 8m47 (M6 round 3)
+          - name: vault-model-t-vault-1-case-2 # measured 8m47
             timeout: 27
             seed: "2"
             args: >-
               --no-default-features --features testkdf --test vault --
               --exact t_vault_1_model_matches_reference
-          - name: vault-model-t-vault-2 # measured 1h45m42 (M6 round 3)
+          - name: vault-model-t-vault-2 # measured 1h45m42
             timeout: 318
             args: >-
               --no-default-features --features testkdf --test vault --
@@ -598,56 +545,50 @@ jobs:
           # T-GEN-4 with 8 + 16 cases, T-GEN-5 for n, L <= 4). T-GEN-3 (10^6
           # characters) and T-GEN-6 (SHA-256 of the 2.2 MB list) run
           # natively only.
-          - name: gen # measured 3m24 (M6 round 1)
+          - name: gen # measured 3m24
             timeout: 11
             args: >-
               --no-default-features --test gen --
               --skip t_gen_3_ --skip t_gen_6_ --skip t_gen_4_valid
               --skip word_draw --skip os_bytes --skip entropy_known
               --skip rng_failure --skip passphrase_too_long
-          # The tests that draw passphrases (each word is found by a scan of
-          # the embedded list), one job per test. Round 1 ran them in one
-          # job, which hit its provisional 180 min cap (DESIGN_NOTES, M6 CI
-          # round 1). Round 2: all passed except `word_draw`, which hit its
-          # provisional 350 cap. Cause, measured with Miri locally (M6 CI
-          # round 3): the test found the longest word with `max_by_key`,
-          # which is quadratic under Stacked Borrows (about 14 h for the
-          # 205,690 words). It now uses a linear loop, is split in two,
-          # and prints phase markers (--nocapture). Both passed in M6 CI
-          # round 3 (41m43 and 13m26) and in M7 CI round 1.
-          # Measured 2h01m10 (M7 round 1; 1h18m57 in M6 round 3). 3x does
-          # not fit under the 360 min job limit: capped at 350.
+          # The tests that draw passphrases, one job per test, so that a
+          # slow test cannot starve the others and each gets a wall time.
+          # The two `word_draw` tests print phase markers (--nocapture), so
+          # a run cut off at its cap shows how far it got.
+          # gen-words-t-gen-4-valid: measured 2h01m10; 3x does not fit under
+          # the 360 min job limit, so it is capped at 350.
           - name: gen-words-t-gen-4-valid
             timeout: 350
             args: >-
               --no-default-features --test gen --
               --exact t_gen_4_valid_policies_produce_valid_output
-          - name: gen-words-word-draw # measured 1h17m43 (M7 round 2)
+          - name: gen-words-word-draw # measured 1h17m43
             timeout: 234
             args: >-
               --no-default-features --test gen --
               --exact word_draw_maps_three_bytes_to_the_listed_word --nocapture
-          - name: gen-words-word-draw-ends # measured 20m06 (M7 round 1)
+          - name: gen-words-word-draw-ends # measured 20m06
             timeout: 61
             args: >-
               --no-default-features --test gen --
               --exact word_draw_first_middle_and_last_index --nocapture
-          - name: gen-words-os-bytes # measured 16m13 (M9 nightly 1; 15m59 in M6 round 3)
+          - name: gen-words-os-bytes # measured 16m13 (15m59 in another run)
             timeout: 49
             args: >-
               --no-default-features --test gen --
               --exact os_bytes_generates_both_modes
-          - name: gen-words-entropy-known # measured 12m07 (M6 round 3)
+          - name: gen-words-entropy-known # measured 12m07
             timeout: 37
             args: >-
               --no-default-features --test gen --
               --exact entropy_known_values_and_both_paths
-          - name: gen-words-rng-failure # measured 15m47 (M7 round 1)
+          - name: gen-words-rng-failure # measured 15m47
             timeout: 48
             args: >-
               --no-default-features --test gen --
               --exact rng_failure_at_every_point_clears_the_slot
-          - name: gen-words-passphrase-too-long # measured 13m42 (M7 round 2)
+          - name: gen-words-passphrase-too-long # measured 13m42
             timeout: 42
             args: >-
               --no-default-features --test gen --
@@ -680,7 +621,7 @@ jobs:
     # test suite under AddressSanitizer, nightly, in the four debug
     # configurations of `test`, under xvfb-run so the clipboard tests run
     # too. The PTY tests' `pwv` children are the same ASan build.
-    # Owner decisions (2026-11-16; DESIGN_NOTES, M9):
+    # Decisions (owner, 2026-11-16):
     # - tests/mem.rs (T-MEM-4's canary scan) is left out: its scanner reads
     #   every readable mapping, and ASan's shadow memory is a reserved
     #   mapping of terabytes. T-MEM-4 itself runs in `e2e`.
@@ -692,7 +633,7 @@ jobs:
     # to files and the last step fails if there is any.
     # RUSTFLAGS replaces .cargo/config.toml's link hardening: acceptable for
     # a test build (T-REPRO-1's script checks the release artefact).
-    # Measured 13m00 to 17m49 (M9 nightly 1); cap 54 (3x).
+    # Measured 13m00 to 17m49; cap 54 (3x).
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 54
@@ -728,7 +669,7 @@ jobs:
         # Reports hold stack traces, addresses, and shadow bytes, never
         # memory contents. Every report fails the step except one named
         # false report, accepted only when the file holds exactly these
-        # two lines (DESIGN_NOTES, "M9 first full run on main", 2026-11-17):
+        # two lines:
         #   WARNING: ptrace appears to be blocked (is seccomp enabled?). ...
         #   Child exited with signal 42.
         # LSan's ptrace self-test (TestPTrace, at a process's first leak
@@ -738,6 +679,9 @@ jobs:
         # status, filled with 0xaaaaaaaa: 0xaa & 0x7f = 42. Nothing was
         # killed and the leak check still runs; a leak would add lines,
         # and a real seccomp kill reports a different signal, so both fail.
+        # (Reproduced with a stand-alone ASan program: a SIGHUP handler
+        # without SA_RESTART, signalled during exit, gives exactly these two
+        # lines; with SA_RESTART, none.)
         run: |
           benign='WARNING: ptrace appears to be blocked (is seccomp enabled?). LeakSanitizer may hang.
           Child exited with signal 42.'
@@ -762,10 +706,10 @@ jobs:
     # repository is public, so GitHub's Arm runners are available). The five
     # configurations of `test`, nightly and on "Run workflow". The arena
     # and the T-MEM-4 scanner use the kernel's page size (an arm64 kernel
-    # may use 16 or 64 KiB pages; DESIGN_NOTES, M9).
+    # may use 16 or 64 KiB pages).
     # If the runner label does not exist, the job waits for a runner and
     # never starts: check the label against GitHub's runner list.
-    # Measured 57m17 (M9 nightly 1); cap 172 (3x).
+    # Measured 57m17; cap 172 (3x).
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 172
@@ -804,7 +748,7 @@ jobs:
     # T-STORE-3 at the nightly size of Section 15.3 (5,000 SIGKILLs at a
     # uniform 0-50 ms into the save loop), nightly and on "run now" (every
     # push until M9), against the runner's ext4 disk.
-    # Measured 3m24 (M6 round 1), 4m07 (M8 round 2), 3m33 (M9 nightly 1).
+    # Measured 3m24, 4m07, 3m33.
     # M9: T-STORE-8, the same kill loop on a LazyFS mount with a simulated
     # power loss (`lazyfs::clear-cache`: unsynced data dropped) after every
     # kill, 5,000 iterations; built from source (scripts/lazyfs.sh).
@@ -847,7 +791,7 @@ jobs:
         run: tail -n 100 "$RUNNER_TEMP/lazyfs/lazyfs.log" || true
 
   perf:
-    # T-PERF-1 (spec 14.12; owner decision 4, M9): unlock at the default
+    # T-PERF-1 (spec 14.12): unlock at the default
     # parameters <= 3 s, a save of 1,000 entries on tmpfs (/dev/shm, so
     # "excluding fsync") <= 50 ms, allocator overhead <= 5 % (in-process
     # benchmark, System vs ZeroizingAlloc::new(false)); medians, release
@@ -882,12 +826,12 @@ jobs:
           grep -q "test result: ok. 3 passed" perf.txt
 
   coredump:
-    # T-MEM-5, "no core file and no coredumpctl entry", on the host the owner
-    # decision assumes (docs/DESIGN_NOTES.md: suid_dumpable = 0) with
+    # T-MEM-5, "no core file and no coredumpctl entry", on the host spec 5.1
+    # assumes (fs.suid_dumpable = 0; `doctor` fails otherwise) with
     # systemd-coredump as the piped core_pattern. A positive control first
     # proves that a crash of a dumpable process does produce an entry here,
     # so the negative check is not vacuous.
-    # Measured 1m19 (M6 round 1); the 10 min floor applies.
+    # Measured 1m19; the 10 min floor applies.
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -934,7 +878,7 @@ jobs:
           coredumpctl --no-pager list || true
 
   supply:
-    # T-SUPPLY-1. Measured 5m31 (M6 round 1; it builds both tools).
+    # T-SUPPLY-1. Measured 5m31 (it builds both tools).
     runs-on: ubuntu-26.04
     timeout-minutes: 17
     steps:
@@ -958,8 +902,8 @@ jobs:
     # gpg (as `e2e` does); the others run without a display, so the "no
     # clipboard" paths are measured too. Fixed seeds (determinism). Release
     # builds, Miri, sanitizers, fuzzing, mutants and `durability` are not
-    # included (spec). Measured 11m42 to 24m27 (M9 round 4, first full
-    # merge; slowest `memtest`); cap 74 (3x the slowest).
+    # included (spec). Measured 11m42 to 24m27 (slowest `memtest`); cap 74
+    # (3x the slowest).
     runs-on: ubuntu-26.04
     timeout-minutes: 74
     strategy:
@@ -1164,18 +1108,18 @@ jobs:
           path: fuzz/artifacts
 
   coverage-report:
-    # Spec 14.13 (M9): after every coverage run, merges them (by line, and
+    # Spec 14.13: after every coverage run, merges them (by line, and
     # regions, functions and branches by source span; scripts/
     # coverage_report.py), checks T-COV-1 .. T-COV-5 against
-    # coverage/baseline.json and DESIGN_NOTES' "Coverage exceptions", and
+    # coverage/baseline.json and docs/EXCEPTIONS.md's "Coverage exceptions", and
     # writes the job summary: tables per Section 3 group and file, the
     # T-COV-3 list of `unsafe` blocks, the uncovered lines of the gated
     # modules, toolchains and seeds, and every Section 14 test ID with its
     # status (test logs of `test`, `e2e` and the coverage runs, plus the
     # result of each job named as evidence). Artefacts kept 30 days.
     # Waits for every job of the run (nightly ones are skipped on pushes).
-    # The only ci.yml job with `contents: write` (spec 14.13; owner decision
-    # 3; the other is release.yml's `publish`, owner 2026-11-19):
+    # The only ci.yml job with `contents: write` (spec 14.13; the other job
+    # with it is release.yml's `publish`):
     # it pushes two SVG badges to the orphan `badges` branch, only from runs
     # on `main` that no fork can start: pushes, the nightly schedule, and
     # "Run workflow" (owner, 2026-11-18; never on pull_request). The
@@ -1247,7 +1191,7 @@ jobs:
           mkdir -p out
           status=0
           python3 -I scripts/coverage_report.py --runs runs/coverage --branch-runs runs/branch \
-            --baseline coverage/baseline.json --notes docs/DESIGN_NOTES.md --jobs needs.json \
+            --baseline coverage/baseline.json --exceptions docs/EXCEPTIONS.md --jobs needs.json \
             --summary "$GITHUB_STEP_SUMMARY" --merged-lcov out/merged.lcov \
             --new-baseline out/baseline-candidate.json --badges out/badges \
             --mutants mutants.json --logs $(find logs -name '*.txt') || status=$?

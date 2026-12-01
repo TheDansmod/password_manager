@@ -15,7 +15,8 @@ and its evidence, which is one or more of
 Uses (standard library only):
   python3 -I scripts/test_ids.py --check            # every named test exists
   python3 -I scripts/test_ids.py --check --spec S   # and S's IDs are all here
-  python3 -I scripts/test_ids.py --markdown         # table for DESIGN_NOTES
+  python3 -I scripts/test_ids.py --markdown         # Markdown table: ID,
+      # milestone, evidence, and whether a gate-by-name step checks it
   python3 -I scripts/test_ids.py --matrix S         # spec S's Section 13 rows,
       # each with its verifying IDs, their tests, and the CI job that checks
       # each test by name (exit 1 if a row names an unknown ID)
@@ -229,6 +230,9 @@ IDS = [
     ("T-MIG-2", "M8", t("tests/mig.rs", "t_mig_2_malicious_pickle_aborts_and_creates_no_marker",
                         "t_mig_2_script_has_no_code_executing_parser")),
     ("T-MIG-3", "M8", t("tests/mig.rs", "t_mig_3_stdout_must_be_a_pipe")),
+    # 14.14
+    ("T-DOC-1", "0.1.0", t("tests/eng.rs", "t_doc_1_retired_log_gone_and_changelog_present",
+                           "selftest_retired_log_matcher")),
 ]
 
 ID_RE = re.compile(r"\bT-[A-Z0-9]+-(?:\d+|\*)")

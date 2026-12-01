@@ -6,8 +6,9 @@
 //! the whole string until every required class occurs. Characters are
 //! written straight into the caller's slot; a rejected candidate is
 //! overwritten by the next attempt, and every error leaves the slot empty.
-//! Deviations from Section 10 (24-bit word draw, separator rule, the
-//! ambiguous set, `&mut dyn` instead of a generic) are in `DESIGN_NOTES.md`.
+//! Section 10 specifies the 24-bit word draw, the separator rule (no a-z,
+//! so that a passphrase decodes in one way only), the nine-character
+//! ambiguous set, and `&mut dyn ByteSource` (rule 7: no generics).
 
 use crate::crypto;
 use crate::secmem::SecretSlot;

@@ -39,8 +39,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[global_allocator]
 static GLOBAL: pwv::alloc::ZeroizingAlloc = pwv::alloc::ZeroizingAlloc::new(true);
 
-/// SHA-256 of `src/wordlist.txt`, as supplied by the owner in
-/// `full_wordlist_sha256sum.txt` (DESIGN_NOTES, M6: word list).
+/// SHA-256 of `src/wordlist.txt` (spec 10.3), as supplied by the owner
+/// with the list.
 const WORDLIST_SHA256: &str = "9b7bb4cc2ede3e5573174339e0547c774b67e769cfda1fbbc93038ec66a93320";
 
 /// `--classes luds`: lower, upper, digit, symbol.
@@ -226,7 +226,7 @@ fn t_gen_1_byte_mapping_is_exact_for_every_n() {
     }
 }
 
-/// T-GEN-1 for the word index (Section 10.2 deviation, DESIGN_NOTES M6):
+/// T-GEN-1 for the word index (Section 10.2):
 /// 205,690 words need a 24-bit draw. All 2^24 values: each index receives
 /// exactly floor(2^24 / n) = 81 values, and exactly the 116,326 values from
 /// 16,660,890 up are rejected. Miri checks the boundaries and a stride.
@@ -273,7 +273,7 @@ fn t_gen_1_word_mapping_is_exact_over_24_bits() {
 
 /// Index of the last of the five longest (24-byte) list words. The word
 /// draw test derives it with a scan and checks this value, natively and
-/// under Miri (DESIGN_NOTES, M6 CI round 3).
+/// under Miri.
 const LONGEST: u32 = 175_813;
 
 /// Under Miri, writes a phase marker to fd 2 so that a run cancelled at its
@@ -307,8 +307,8 @@ fn word_draw_maps_three_bytes_to_the_listed_word() {
     // The last longest word, tracked as (index, length) only. Do not use
     // `max_by_key` here: it carries a `&str` into the list through every
     // step, and Miri's Stacked Borrows bookkeeping for that is quadratic in
-    // the number of words visited (hours for 205,690 words; DESIGN_NOTES,
-    // M6 CI round 3). This loop selects the same word and is linear.
+    // the number of words visited (measured with Miri: about 14 h for the
+    // 205,690 words). This loop selects the same word and is linear.
     let mut found = (0u32, 0usize);
     for (i, w) in (0u32..).zip(WORDS.split_terminator('\n')) {
         if w.len() >= found.1 {
@@ -343,9 +343,9 @@ fn word_draw_maps_three_bytes_to_the_listed_word() {
 }
 
 /// The word draw at the list's ends: first, middle, and last index (the
-/// last repeated), with separator '-'. Split from
-/// `word_draw_maps_three_bytes_to_the_listed_word` (DESIGN_NOTES, M6 CI
-/// round 2); the assertions are unchanged.
+/// last repeated), with separator '-'. Kept apart from
+/// `word_draw_maps_three_bytes_to_the_listed_word` so that each gets its
+/// own Miri job and wall time.
 #[test]
 fn word_draw_first_middle_and_last_index() {
     const T: &str = "word_draw_first_middle_and_last_index";
@@ -481,7 +481,7 @@ fn p_valid(sizes: &[f64], len: i32) -> f64 {
 /// characters), 50,000 passwords = 10^6 characters. Chi-square per
 /// position (50,000 samples each) and pooled (10^6) against the exact
 /// output distribution, at alpha = 1e-6 with 93 degrees of freedom
-/// (critical value 172.747, mpmath; DESIGN_NOTES M6). The expected
+/// (critical value 172.747, computed with mpmath 1.3.0). The expected
 /// frequencies are not 1/94: stage 2 conditions on class coverage, which
 /// favours the smaller classes. For a character c in class i,
 /// P(c at a position) = (1/n) * P(the other L - 1 positions cover every
@@ -615,7 +615,7 @@ fn classes_from(mask: u8) -> Classes {
     [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0]
 }
 
-/// Separators allowed by DESIGN_NOTES M6: printable ASCII 0x20..=0x7E
+/// Separators allowed by Section 10.1: printable ASCII 0x20..=0x7E
 /// except a-z (a letter separator would make passphrases ambiguous).
 fn allowed_sep(c: u8) -> bool {
     (0x20..=0x7E).contains(&c) && !c.is_ascii_lowercase()
@@ -650,7 +650,7 @@ fn valid_policy() -> impl Strategy<Value = Gen> {
 /// natively; within 1e-9 bits under Miri, which adds deliberate,
 /// non-deterministic error of a few ULP to inexact float operations
 /// (`powi`, `log2`), so two calls of the same function can differ there
-/// (DESIGN_NOTES, M6 CI round 1).
+/// (an exact comparison failed under Miri only).
 fn same_bits(got: f64, want: Option<f64>) -> bool {
     want.is_some_and(|w| {
         if cfg!(miri) {
@@ -1011,7 +1011,7 @@ fn t_gen_5_inclusion_exclusion_matches_brute_force() {
 }
 
 /// Entropy of the policies the spec quotes (Section 10.2), from exact
-/// big-integer values (Python, DESIGN_NOTES M6), including lengths whose
+/// big-integer values (computed with Python), including lengths whose
 /// count overflows u128, where only the log2 path exists; and the exact
 /// path against the log2 path wherever the count fits u128.
 #[test]
@@ -1056,7 +1056,7 @@ fn entropy_known_values_and_both_paths() {
 
 // ------------------------------------------------------------ T-GEN-6
 
-/// T-GEN-6 (Section 10.3, with the owner's list; DESIGN_NOTES M6):
+/// T-GEN-6 (Section 10.3, with the owner's list):
 /// 205,690 lines, unique (and sorted), every word `[a-z-]+` of lower-case
 /// ASCII, LF line ends with a final LF, SHA-256 equal to the pinned digest.
 /// Also: the longest passphrase fits the `Gen` slot, and with `-` as the
@@ -1182,8 +1182,8 @@ fn sample_rejects_malformed_input() {
     }
 }
 
-/// `--no-ambiguous` removes exactly I l 1 O 0 \ ` ' " (DESIGN_NOTES M6:
-/// the union of both readings of Section 10.1), and nothing else.
+/// `--no-ambiguous` removes exactly I l 1 O 0 \ ` ' " (Section 10.1: the
+/// nine characters), and nothing else.
 #[test]
 fn no_ambiguous_removes_exactly_the_nine_characters() {
     let mut want: Vec<u8> = b"Il1O0\\`'\"".to_vec();

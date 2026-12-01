@@ -4,7 +4,7 @@
 //! UTF-16LE. Mid-session, a secret may be found only inside the arena and
 //! the master password nowhere; after the wipe, nothing anywhere.
 //!
-//! The one accepted exception (rule 5, DESIGN_NOTES "Heap copies") is the
+//! The one accepted exception (rule 5, docs/EXCEPTIONS.md "Heap copies") is the
 //! value that is on the clipboard at the moment of the scan: `arboard`
 //! keeps it on the heap. It is asserted narrowly: that value only, only
 //! while it is on the clipboard, only in private anonymous memory.
@@ -122,7 +122,8 @@ mod scan {
     /// (`PM_GUARD_REGION`). Such a page faults on every access, the
     /// process's own included, so it holds no data. glibc 2.42 places
     /// thread-stack guards this way, inside the stack's `rw-p` mapping
-    /// (DESIGN_NOTES, M8 CI round 1).
+    /// (`/proc/<pid>/mem` then returns `EIO` for that page only; seen with
+    /// `arboard`'s X11 thread on ubuntu-26.04).
     fn is_guard(pagemap: &std::fs::File, addr: usize) -> bool {
         let mut e = [0u8; 8];
         let at = (addr / page() * 8) as u64;

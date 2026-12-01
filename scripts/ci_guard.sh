@@ -1,9 +1,11 @@
 #!/bin/sh
 # Runs a command under a memory guard: `scripts/ci_guard.sh <command...>`.
 #
-# Why: in M7 CI round 1 the `test` job ended with "The hosted runner lost
-# communication with the server", which leaves no evidence in the log
-# (DESIGN_NOTES, M7 CI round 1). While the command runs, this script
+# Why: a `test` job once ended with "The hosted runner lost communication
+# with the server" while tests/e2e.rs ran. That leaves no evidence in the
+# log, and no cause was found (89 local runs did not reproduce it). Memory
+# exhaustion is one documented way to lose a runner, so while the command
+# runs, this script
 #   - prints one line a minute to stderr (time, available memory, load), so
 #     the log shows the state of the machine shortly before any such loss;
 #   - if available memory falls below LOW_MIB, names the largest process
