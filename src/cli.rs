@@ -1073,18 +1073,18 @@ impl Session<'_> {
         })
     }
 
-    /// Starts the clipboard deadline; a one-shot command then stays alive
-    /// until it expires or Enter is pressed (Section 11.3 step 5).
+    /// Starts the clipboard deadline and ends the copy message, whose
+    /// start (`Copied. ` or the field and entry) the caller wrote; a
+    /// one-shot command then stays alive until the deadline or until Enter
+    /// is pressed (Section 11.3 step 5).
     fn copied(&mut self) -> Result<(), Fail> {
         let secs = self.opts.clip;
         self.clip_deadline = Some(Instant::now() + Duration::from_secs(secs));
         if !self.one_shot {
-            self.say(&format!("Copied. Clearing in {secs} s.\n"));
+            self.say(&format!("Clearing in {secs} s.\n"));
             return Ok(());
         }
-        self.say(&format!(
-            "Copied. Clearing in {secs} s (Enter to clear now).\n"
-        ));
+        self.say(&format!("Clearing in {secs} s (Enter to clear now).\n"));
         while let Some(d) = self.clip_deadline {
             let left = d.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -1300,6 +1300,14 @@ fn cmd_copy(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
     let key = cmd.arg(buf, 1).unwrap_or_default();
     let f = field(&e, key).ok_or(vault::Error::NoField)?;
     ses.clip.copy(f.value, &mut ses.clip_slot)?;
+    // `Copied "<key>" of "<name>". `: the stored key and the name, from
+    // the model, each in its own write; never formatted on the heap
+    // (Invariant M).
+    ses.term.write(b"Copied \"");
+    ses.term.write_sanitized(f.key);
+    ses.term.write(b"\" of \"");
+    ses.term.write_sanitized(e.name);
+    ses.term.write(b"\". ");
     ses.copied()
 }
 
@@ -1312,6 +1320,8 @@ fn cmd_gen(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
     let copied = ses.clip.copy(ses.r#gen.expose(), &mut ses.clip_slot);
     ses.r#gen.clear();
     copied?;
+    // Nothing was stored, so there is no field or entry to name.
+    ses.say("Copied. ");
     ses.copied()
 }
 
@@ -1406,7 +1416,8 @@ fn cmd_set(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
     let v = ses.vault.as_ref().ok_or_else(no_vault)?;
     let e = v.model.get(ses.pw1.expose()).ok_or(vault::Error::NoEntry)?;
     // Replacing any value asks first. The question names the stored key
-    // and the entry, written from the model, never formatted (S-2).
+    // and the entry, written from the model, never formatted on the heap
+    // (Invariant M).
     if let Some(f) = field(&e, ses.pw2.expose()) {
         ses.term.write(b"Replace the value of \"");
         ses.term.write_sanitized(f.key);
@@ -1803,9 +1814,9 @@ const fn row(
 pub const COMMANDS: &[CommandSpec] = &[
     row(&["init"], "init [--kdf-memory MiB] [--kdf-time t] [--accept-weak-password]", "create a vault", (0, 0), KEY_FLAGS, false, cmd_init),
     row(&["ls"], "ls [pattern]", "list entry names", (0, 1), &[], true, cmd_ls),
-    row(&["show"], "show <name>", "list an entry's field keys; values are never shown", (1, 1), &[], true, cmd_show),
+    row(&["show", "cat"], "show (cat) <name>", "list an entry's field keys; values are never shown", (1, 1), &[], true, cmd_show),
     row(&["reveal"], "reveal <name> <field>", "print one value, then clear the screen", (2, 2), &[], true, cmd_reveal),
-    row(&["copy"], "copy <name> <field>", "copy a value to the clipboard, with expiry", (2, 2), &[], true, cmd_copy),
+    row(&["copy", "cp"], "copy (cp) <name> <field>", "copy a value to the clipboard, with expiry", (2, 2), &[], true, cmd_copy),
     row(&["add"], "add <name>", "create an entry, field by field; values hidden, twice", (1, 1), &[], true, cmd_add),
     row(&["set"], "set <name> <field> [--gen [options]]", "create or replace a field; replacing asks first", (2, 2), SET_FLAGS, true, cmd_set),
     row(&["unset"], "unset <name> <field>", "remove a field", (2, 2), &[], true, cmd_unset),
