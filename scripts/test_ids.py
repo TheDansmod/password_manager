@@ -157,6 +157,9 @@ IDS = [
     ("T-E2E-13", "0.1.0", t("tests/e2e.rs", "t_e2e_13_every_value_is_read_hidden_twice",
                             "t_e2e_13_replacing_any_value_always_asks_first",
                             "t_e2e_13_removed_options_and_copy_without_a_field_are_refused")),
+    ("T-E2E-14", "0.1.0", t("tests/e2e.rs", "t_e2e_14_cp_and_cat_behave_like_copy_and_show")
+     + t("tests/cli.rs", "t_e2e_14_aliases_are_exactly_cp_cat_exit_and_lock")
+     + t("tests/clip.rs", "t_e2e_14_the_copy_message_names_the_key_and_the_entry")),
     # 14.8
     ("T-CLIP-1", "M7", t("tests/clip.rs", "t_clip_1_copy_sets_the_history_exclusion_hint")),
     ("T-CLIP-2", "M7", t("tests/clip.rs", "t_clip_2_clipboard_is_cleared_after_the_timeout")),

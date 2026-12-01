@@ -6,11 +6,17 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Aliases: `cp` for `copy` and `cat` for `show`.
+
 ### Changed
 
 - All values are hidden: `show` prints an entry's field keys only, and
   `reveal` is the only command that displays a value.
 - `copy` needs a field: `copy <name> <field>`.
+- `copy` says what it copied: `Copied "<key>" of "<name>". Clearing in
+  <N> s.`
 - All values are entered hidden, twice, in `add` and `set`, unless
   generated; `set` asks before it replaces any existing value.
 

@@ -357,7 +357,11 @@ mod scan {
         assert!(p.expect(PROMPT));
         assert!(p.count(C1) >= 1, "reveal showed the value");
         run(p, "copy site password");
-        assert_eq!(p.saw("Copied. Clearing in"), clipboard, "copy");
+        assert_eq!(
+            p.saw("Copied \"password\" of \"site\". Clearing in"),
+            clipboard,
+            "copy"
+        );
         p.send("set site pin\n");
         assert!(p.answer("Value: ", C2));
         assert!(p.answer("Again: ", C2));
@@ -513,7 +517,11 @@ mod scan {
             assert!(p.answer("Press Enter to clear the screen. ", ""));
             assert!(p.expect(PROMPT));
             run(&mut p, "copy site password");
-            assert_eq!(p.saw("Copied. Clearing in"), clipboard, "copy");
+            assert_eq!(
+                p.saw("Copied \"password\" of \"site\". Clearing in"),
+                clipboard,
+                "copy"
+            );
             if clipboard && x11() {
                 assert!(pasted() == C1.as_bytes(), "C1 is on the clipboard");
             }
@@ -552,6 +560,18 @@ mod scan {
         assert_eq!(c6.len(), 27, "generated length");
         p.send("\n");
         assert!(p.expect(PROMPT));
+        // The copy message names the canary key and entry (T-E2E-14),
+        // written from the model, so they are still only in the arena
+        // below. The scans run after the clipboard expiry, when C6 must
+        // be nowhere outside the arena either.
+        run(&mut p, &format!("copy {N} {K}"));
+        if display() {
+            let msg = format!("Copied \"{K}\" of \"{N}\". Clearing in {CLIP_TIMEOUT} s.");
+            assert!(p.saw(&msg), "the copy message");
+            std::thread::sleep(Duration::from_secs(CLIP_TIMEOUT + 2));
+        } else {
+            assert!(!p.saw("Copied"), "a copy without a clipboard");
+        }
         p.send("passwd\n");
         assert!(p.answer("Current master password: ", P));
         assert!(p.answer("[Y/n] ", "n"));
