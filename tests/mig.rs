@@ -433,16 +433,16 @@ fn good() -> Legacy {
     ]
 }
 
-/// What `good()` must become: sorted by name bytes, field order kept,
-/// sensitivity by the default list, the B2 `None` an empty value.
+/// What `good()` must become: sorted by name bytes, field order kept, the
+/// legacy marker 1 on every field, the B2 `None` an empty value.
 fn good_model() -> Model {
-    let f = |k: &str, sens: bool, v: &str| (k.to_owned(), sens, v.to_owned());
+    let f = |k: &str, marker: bool, v: &str| (k.to_owned(), marker, v.to_owned());
     vec![
         (
             "Bank".into(),
             vec![
                 f("PIN", true, "CANARY-mig-pin-2"),
-                f("note", false, "line 1\nline 2"),
+                f("note", true, "line 1\nline 2"),
             ],
         ),
         (
@@ -450,16 +450,16 @@ fn good_model() -> Model {
             vec![
                 f("API Key", true, "CANARY-mig-key-3 \"quoted\" \\ back"),
                 f("Recovery Codes", true, "CANARY-mig-rc-4\nsecond"),
-                f("password hint", false, "not sensitive by its key"),
+                f("password hint", true, "not sensitive by its key"),
             ],
         ),
         ("empty".into(), vec![]),
         (
             "github".into(),
             vec![
-                f("Username", false, "octo"),
+                f("Username", true, "octo"),
                 f("Password", true, "CANARY-mig-pw-1"),
-                f("Email", false, "octo@example.org"),
+                f("Email", true, "octo@example.org"),
             ],
         ),
         (
@@ -519,6 +519,37 @@ fn t_mig_1_legacy_fixture_imports_the_expected_model_with_its_warning() {
         assert_eq!(m.len(), 10);
         assert!(m.iter().any(|e| e.0 == "github (imported)"));
     }
+}
+
+/// The script itself writes the legacy marker 1 on every field (`pwv
+/// import` would set it anyway, so only the script's own output shows
+/// it): the body read from the pipe is canonical, every marker is 1, and
+/// it holds the expected model.
+#[test]
+fn t_mig_1_script_writes_the_legacy_marker_1_on_every_field() {
+    let rig = Rig::new(&Gpg::StandIn);
+    let vault = rig.legacy_vault("legacy.enc", &good());
+    let out = rig.path("body.bin");
+    let mut cmd = common::shell_command(&format!("cat > '{}'", out.display()));
+    rig.env(&mut cmd);
+    let mut p = Pty::spawn_piped(&Rig::script(&vault), cmd);
+    assert!(p.answer(ASK, LEGACY), "gpg did not ask for the passphrase");
+    assert!(p.expect("5 entries, 9 fields, 1 warnings"), "summary");
+    assert_eq!(p.exit_code(), Some(0));
+    let body = std::fs::read(&out).expect("the script's body");
+    let markers: Vec<bool> = pwv::format::parse_body(&body)
+        .expect("a canonical body")
+        .flat_map(|e| e.fields.map(|f| f.legacy_marker))
+        .collect();
+    assert_eq!(markers.len(), 9);
+    assert!(
+        markers.iter().all(|&m| m),
+        "a field with the legacy marker 0"
+    );
+    assert!(
+        common::vaults::read_body(&body) == good_model(),
+        "unexpected model"
+    );
 }
 
 #[test]

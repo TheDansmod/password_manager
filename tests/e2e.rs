@@ -1,5 +1,5 @@
 //! End-to-end tests through a PTY (spec Section 14.7): T-E2E-1 to
-//! T-E2E-12, plus the binary-level halves of T-CRY-2, T-STORE-5, and
+//! T-E2E-13, plus the binary-level halves of T-CRY-2, T-STORE-5, and
 //! T-STORE-9.
 //!
 //! The captured screen holds the test's canary secrets, so no assertion
@@ -22,7 +22,6 @@ const PW: &str = "Vk7#qunmp2!xbrw9Tz-e2e";
 /// Another one, for `passwd`.
 const PW2: &str = "Hq4@zzmrt8?pdxk3Wn-e2e";
 const PROMPT: &str = "pwv> ";
-const MASK: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
 const KDF: [&str; 2] = ["--kdf-memory", "64"];
 
 /// `pwv init` with the chosen password `pw`; true if the vault was created.
@@ -69,19 +68,23 @@ fn model(home: &Home, pw: &str) -> Model {
     unlock_model(&file, pw.as_bytes()).expect("vault opens").1
 }
 
-/// `add <name>` with typed and hidden fields: (key, value, hidden).
-fn add(p: &mut Pty, name: &str, fields: &[(&str, &str, bool)]) {
+/// The question of `add` for each value.
+const HOW: &str = "Value: hidden or gen [options]? [hidden] ";
+
+/// Answers the two hidden prompts of a value with `value`.
+fn hidden(p: &mut Pty, value: &str) {
+    assert!(p.answer("Value: ", value), "no hidden value prompt");
+    assert!(p.answer("Again: ", value), "no repeat prompt");
+}
+
+/// `add <name>` with (key, value) fields, each value entered hidden,
+/// twice, after Enter (the default answer, `hidden`).
+fn add(p: &mut Pty, name: &str, fields: &[(&str, &str)]) {
     p.send(&format!("add {name}\n"));
-    for (key, value, hidden) in fields {
+    for (key, value) in fields {
         assert!(p.answer("Field key (. to finish): ", key));
-        if *hidden {
-            assert!(p.answer("gen [options]? ", "hidden"));
-            assert!(p.answer("Value (hidden): ", value));
-            assert!(p.answer("Repeat: ", value));
-        } else {
-            assert!(p.answer("gen [options]? ", "typed"));
-            assert!(p.answer("Value: ", value));
-        }
+        assert!(p.answer(HOW, ""));
+        hidden(p, value);
     }
     assert!(p.answer("Field key (. to finish): ", "."));
     assert!(p.expect(PROMPT));
@@ -95,10 +98,7 @@ fn seeded() -> Home {
     add(
         &mut p,
         "site",
-        &[
-            ("user", "alice", false),
-            ("password", "CANARY-e2e-pw-1", true),
-        ],
+        &[("user", "alice"), ("password", "CANARY-e2e-pw-1")],
     );
     quit(p);
     home
@@ -226,7 +226,7 @@ fn t_e2e_2_missing_vault_names_init_and_creates_nothing() {
         &["ls"],
         &["show", "x"],
         &["reveal", "x", "y"],
-        &["copy", "x"],
+        &["copy", "x", "y"],
         &["add", "x"],
         &["set", "x", "y"],
         &["rm", "x"],
@@ -243,36 +243,67 @@ fn t_e2e_2_missing_vault_names_init_and_creates_nothing() {
 
 // ------------------------------------------------------------ T-E2E-3
 
+/// Canaries for T-E2E-3: one per field, distinct.
+const E2E3: [&str; 3] = [
+    "CANARY-e2e3-username-Qz7",
+    "CANARY-e2e3-password-Lm4",
+    "CANARY-e2e3-note-Hx2",
+];
+
 #[test]
-fn t_e2e_3_ls_names_only_and_show_masks() {
+fn t_e2e_3_ls_and_show_print_no_values() {
     let home = Home::new();
     init(&home);
-    let long = "CANARY-e2e-".repeat(30);
+    let long = "CANARY-e2e3-long-".repeat(30);
     let mut p = open(&home);
     add(
         &mut p,
         "alpha",
-        &[("user", "CANARY-e2e-plain", false), ("pin", "7", true)],
+        &[
+            ("username", E2E3[0]),
+            ("password", E2E3[1]),
+            ("note", E2E3[2]),
+        ],
     );
-    add(&mut p, "\"Beta mail\"", &[("password", &long, true)]);
-    let (before, keys) = (p.count("CANARY-e2e-plain"), p.count("user"));
+    add(&mut p, "\"Beta mail\"", &[("password", &long)]);
+    assert_eq!(p.count("CANARY"), 0, "a value was echoed while typed");
+    quit(p);
+    // Positive control: the values are stored.
+    let m = model(&home, PW);
+    assert!(m[1].0 == "alpha" && m[1].1.iter().map(|f| f.2.as_str()).eq(E2E3));
+    assert!(m[0].0 == "Beta mail" && m[0].1[0].2 == long);
+    // A new session: everything on its screen was written by `pwv`.
+    let mut p = open(&home);
     run(&mut p, "ls");
-    assert!(p.saw("ls\r\nBeta mail\r\nalpha\r\n"), "names in byte order");
+    assert!(
+        p.saw("ls\r\nBeta mail\r\nalpha\r\npwv> "),
+        "names only, byte order"
+    );
     run(&mut p, "ls ALP");
+    assert!(p.saw("ls ALP\r\nalpha\r\npwv> "));
     run(&mut p, "ls nothing-matches");
-    assert_eq!(p.count("CANARY-e2e-plain"), before, "ls printed a value");
-    assert_eq!(p.count("user"), keys, "ls printed a key");
-    // show: 8 bullets per sensitive value, whatever its length.
+    assert!(p.saw("ls nothing-matches\r\npwv> "));
+    // `show`: the name, then every key on its own line, and nothing else.
     run(&mut p, "show alpha");
-    assert!(p.saw(&format!("  pin: {MASK}\r\n")));
-    assert!(p.saw("  user: CANARY-e2e-plain\r\n"));
+    assert!(
+        p.saw("show alpha\r\nalpha\r\n  username\r\n  password\r\n  note\r\npwv> "),
+        "show prints the keys only"
+    );
     run(&mut p, "show \"Beta mail\"");
-    assert!(p.saw(&format!("  password: {MASK}\r\n")));
-    assert_eq!(p.count("\u{2022}"), 16, "exactly 8 bullets per value");
-    assert!(!p.saw(&long), "sensitive value visible");
+    assert!(p.saw("\r\nBeta mail\r\n  password\r\npwv> "));
     run(&mut p, "show missing");
     assert!(p.saw("pwv: no such entry"));
+    // The raw byte stream: no value, no part of one, no bullet.
+    assert_eq!(p.count("CANARY"), 0, "a value reached the terminal");
+    assert_eq!(p.count("\u{2022}"), 0, "a masking bullet");
     quit(p);
+    // One-shot: the same.
+    let mut p = home.spawn(&["show", "alpha"]);
+    assert!(p.answer("Master password: ", PW));
+    assert_eq!(p.exit_code(), Some(0));
+    assert!(p.saw("alpha\r\n  username\r\n  password\r\n  note\r\n"));
+    assert_eq!(p.count("CANARY"), 0, "a value reached the terminal");
+    assert_eq!(p.count("\u{2022}"), 0, "a masking bullet");
 }
 
 // ------------------------------------------------------------ T-E2E-4
@@ -314,8 +345,8 @@ fn t_e2e_5_add_and_set_errors_keep_the_session() {
     // character), over-length key: error, prompt again, session continues.
     p.send("add shop\n");
     assert!(p.answer("Field key (. to finish): ", "user"));
-    assert!(p.answer("gen [options]? ", "typed"));
-    assert!(p.answer("Value: ", "bob"));
+    assert!(p.answer(HOW, "hidden"));
+    hidden(&mut p, "bob");
     assert!(p.answer("Field key (. to finish): ", "USER"));
     assert!(p.expect("the entry already has a field with that key"));
     assert!(p.answer("Field key (. to finish): ", "bad\x01key"));
@@ -323,18 +354,22 @@ fn t_e2e_5_add_and_set_errors_keep_the_session() {
     assert!(p.answer("Field key (. to finish): ", &"k".repeat(65)));
     assert!(p.expect("pwv: "));
     assert!(p.answer("Field key (. to finish): ", "pin"));
-    assert!(p.answer("gen [options]? ", "nonsense"));
-    assert!(p.expect("answer typed, hidden, or gen"));
+    assert!(p.answer(HOW, "nonsense"));
+    assert!(p.expect("pwv: answer hidden or gen [options]"));
+    // There is no `typed` answer any more: refused like any other word.
     assert!(p.answer("Field key (. to finish): ", "pin"));
-    assert!(p.answer("gen [options]? ", "hidden"));
-    assert!(p.answer("Value (hidden): ", "1111"));
-    assert!(p.answer("Repeat: ", "2222"));
+    assert!(p.answer(HOW, "typed"));
+    assert!(p.expect("pwv: answer hidden or gen [options]"));
+    assert!(p.answer("Field key (. to finish): ", "pin"));
+    assert!(p.answer(HOW, ""));
+    assert!(p.answer("Value: ", "1111"));
+    assert!(p.answer("Again: ", "2222"));
     assert!(p.expect("the two entries differ"));
     assert!(p.answer("Field key (. to finish): ", "pin"));
-    assert!(p.answer("gen [options]? ", "gen --len 7"));
+    assert!(p.answer(HOW, "gen --len 7"));
     assert!(p.expect("--len must be between 8 and 128"));
     assert!(p.answer("Field key (. to finish): ", "pin"));
-    assert!(p.answer("gen [options]? ", "gen --len 12 --classes d"));
+    assert!(p.answer(HOW, "gen --len 12 --classes d"));
     assert!(p.expect("Entropy: "));
     assert!(p.answer("Field key (. to finish): ", "."));
     assert!(p.expect(PROMPT));
@@ -349,63 +384,19 @@ fn t_e2e_5_add_and_set_errors_keep_the_session() {
     run(&mut p, "set shop \"unterminated");
     assert!(p.saw("unterminated quote"));
     p.send("set shop note\n");
-    assert!(p.answer("Value: ", "typed note"));
+    hidden(&mut p, "hidden note");
     assert!(p.expect(PROMPT));
     quit(p);
     let m = model(&home, PW);
     let shop = &m.iter().find(|e| e.0 == "shop").expect("shop").1;
     assert_eq!(shop.len(), 3);
-    assert_eq!(shop[0], ("user".into(), false, "bob".into()));
+    assert_eq!(shop[0], ("user".into(), true, "bob".into()));
     assert_eq!(
         (shop[1].0.as_str(), shop[1].1, shop[1].2.len()),
         ("pin", true, 12)
     );
     assert!(shop[1].2.bytes().all(|b| b.is_ascii_digit()));
-    assert_eq!(shop[2], ("note".into(), false, "typed note".into()));
-}
-
-#[test]
-fn t_e2e_5_set_replacing_a_sensitive_value_needs_confirmation() {
-    let home = seeded();
-    let mut p = open(&home);
-    p.send("set site password\n");
-    assert!(p.answer("Replace the sensitive value? [y/N] ", ""));
-    assert!(p.expect("not confirmed; nothing was changed"));
-    assert!(p.expect(PROMPT));
-    p.send("set site password\n");
-    assert!(p.answer("Replace the sensitive value? [y/N] ", "y"));
-    assert!(p.answer("Value (hidden): ", "CANARY-e2e-pw-2"));
-    assert!(p.answer("Repeat: ", "CANARY-e2e-pw-2"));
-    assert!(p.expect(PROMPT));
-    p.send("set site user --sensitive\n");
-    assert!(p.answer("Value (hidden): ", "carol"));
-    assert!(p.answer("Repeat: ", "carol"));
-    assert!(p.expect(PROMPT));
-    p.send("unset site user\n");
-    assert!(p.answer("Remove the field? [y/N] ", "n"));
-    assert!(p.expect(PROMPT));
-    run(&mut p, "mvfield site password Passphrase");
-    run(&mut p, "mvfield site user Passphrase");
-    assert!(p.saw("the entry already has a field with that key"));
-    run(&mut p, "mv site site2");
-    quit(p);
-    assert!(!{
-        let mut q = open(&home);
-        let seen = q.saw("CANARY-e2e-pw-2");
-        quit(q);
-        seen
-    });
-    let m = model(&home, PW);
-    assert_eq!(
-        m,
-        vec![(
-            "site2".to_owned(),
-            vec![
-                ("user".into(), true, "carol".into()),
-                ("Passphrase".into(), true, "CANARY-e2e-pw-2".into()),
-            ]
-        )]
-    );
+    assert_eq!(shop[2], ("note".into(), true, "hidden note".into()));
 }
 
 #[test]
@@ -463,8 +454,8 @@ fn t_e2e_7_sigint_cancels_the_command() {
     // Inside the guided add: the entry is abandoned, nothing is saved.
     p.send("add halfway\n");
     assert!(p.answer("Field key (. to finish): ", "user"));
-    assert!(p.answer("gen [options]? ", "typed"));
-    assert!(p.answer("Value: ", "x"));
+    assert!(p.answer(HOW, ""));
+    hidden(&mut p, "x");
     assert!(p.expect("Field key (. to finish): "));
     p.signal(Signal::SIGINT);
     assert!(p.expect("cancelled"));
@@ -472,8 +463,8 @@ fn t_e2e_7_sigint_cancels_the_command() {
     // Ctrl-C typed at a hidden prompt: cancelled, echo restored.
     let saved = termios(&p);
     p.send("set site password\n");
-    assert!(p.answer("Replace the sensitive value? [y/N] ", "y"));
-    assert!(p.expect("Value (hidden): "));
+    assert!(p.answer(REPLACE_PASSWORD, "y"));
+    assert!(p.expect("Value: "));
     assert_ne!(termios(&p), saved, "echo is off at a hidden prompt");
     p.send("\x03");
     assert!(p.expect(PROMPT));
@@ -494,8 +485,8 @@ fn t_e2e_7_sigterm_sighup_sigquit_exit_cleanly_and_restore_termios() {
         let saved = termios(&p);
         // Mid-command, at a hidden prompt, where echo is off.
         p.send("set site password\n");
-        assert!(p.answer("Replace the sensitive value? [y/N] ", "y"));
-        assert!(p.expect("Value (hidden): "));
+        assert!(p.answer(REPLACE_PASSWORD, "y"));
+        assert!(p.expect("Value: "));
         assert_ne!(termios(&p), saved, "echo is off at a hidden prompt");
         p.signal(sig);
         assert_eq!(p.exit_code(), Some(0), "orderly exit");
@@ -520,13 +511,13 @@ fn t_e2e_8_control_and_bidi_characters_are_shown_as_escapes() {
     run(&mut p, &format!("add \"x{title}\""));
     run(&mut p, &format!("mv site \"x{title}\""));
     p.send("set site note\n");
-    assert!(p.answer("Value: ", &format!("v{title}")));
+    hidden(&mut p, &format!("v{title}"));
     assert!(p.expect(PROMPT));
     // A bidi override is valid content.
     p.send(&format!("add {evil}\n"));
     assert!(p.answer("Field key (. to finish): ", "k\u{2066}"));
-    assert!(p.answer("gen [options]? ", "typed"));
-    assert!(p.answer("Value: ", "v\u{202a}"));
+    assert!(p.answer(HOW, ""));
+    hidden(&mut p, "v\u{202a}");
     assert!(p.answer("Field key (. to finish): ", "."));
     assert!(p.expect(PROMPT));
     assert_eq!(p.count("\x1b"), 0, "raw ESC reached the terminal");
@@ -538,7 +529,7 @@ fn t_e2e_8_control_and_bidi_characters_are_shown_as_escapes() {
         m[0],
         (
             evil.to_owned(),
-            vec![("k\u{2066}".into(), false, "v\u{202a}".into())]
+            vec![("k\u{2066}".into(), true, "v\u{202a}".into())]
         )
     );
     // One-shot, so the name is not echoed by typing: the stored name, key,
@@ -555,7 +546,7 @@ fn t_e2e_8_control_and_bidi_characters_are_shown_as_escapes() {
         }
         let want = match args[0] {
             "ls" => "ev\\u{202e}il\r\n",
-            "show" => "  k\\u{2066}: v\\u{202a}\r\n",
+            "show" => "  k\\u{2066}\r\n",
             _ => "v\\u{202a}",
         };
         assert!(p.saw(want), "visible escape missing");
@@ -783,7 +774,7 @@ fn t_e2e_11_passwd_then_only_the_new_password_opens() {
     assert!(p.expect(PROMPT));
     // The session keeps working under the new key.
     p.send("set site note\n");
-    assert!(p.answer("Value: ", "after passwd"));
+    hidden(&mut p, "after passwd");
     assert!(p.expect(PROMPT));
     quit(p);
     assert!(!{
@@ -906,6 +897,185 @@ fn t_e2e_12_no_terminal_is_exit_4() {
     }
 }
 
+// ------------------------------------------------------------ T-E2E-13
+
+/// The question before `set` replaces `site`'s `password`.
+const REPLACE_PASSWORD: &str = "Replace the value of \"password\" in \"site\"? [y/N] ";
+
+/// T-E2E-13: `add` and `set` read every value hidden, twice, whatever its
+/// key. A mismatch is refused and asked again: `add` asks for the field
+/// again; `set` changes nothing.
+#[test]
+fn t_e2e_13_every_value_is_read_hidden_twice() {
+    let home = seeded();
+    let mut p = open(&home);
+    let saved = termios(&p);
+    p.send("add acct\n");
+    for (key, answer, value) in [
+        ("username", "", "CANARY-e2e13-username"),
+        ("url", "hidden", "CANARY-e2e13-url"),
+        ("note", "", "CANARY-e2e13-note"),
+    ] {
+        assert!(p.answer("Field key (. to finish): ", key));
+        assert!(p.answer(HOW, answer));
+        assert!(p.expect("Value: "));
+        assert_ne!(termios(&p), saved, "{key}: echo on at the value prompt");
+        p.send(value);
+        p.send("\n");
+        assert!(p.expect("Again: "));
+        assert_ne!(termios(&p), saved, "{key}: echo on at the repeat prompt");
+        if key == "url" {
+            p.send("CANARY-e2e13-other\n");
+            assert!(p.expect("pwv: the two entries differ; nothing was changed"));
+            assert!(p.answer("Field key (. to finish): ", key));
+            assert!(p.answer(HOW, answer));
+            hidden(&mut p, value);
+        } else {
+            p.send(value);
+            p.send("\n");
+        }
+    }
+    assert!(p.answer("Field key (. to finish): ", "."));
+    assert!(p.expect(PROMPT));
+    assert_eq!(termios(&p), saved, "echo restored after the values");
+    // `set` of a new field: no question, the value hidden, twice.
+    p.send("set acct email\n");
+    hidden(&mut p, "CANARY-e2e13-email");
+    assert!(p.expect(PROMPT));
+    p.send("set acct pin\n");
+    assert!(p.answer("Value: ", "CANARY-e2e13-pin-1"));
+    assert!(p.answer("Again: ", "CANARY-e2e13-pin-2"));
+    assert!(p.expect("pwv: the two entries differ; nothing was changed"));
+    assert!(p.expect(PROMPT));
+    assert_eq!(
+        p.count("Replace the value"),
+        0,
+        "a new field needs no question"
+    );
+    assert_eq!(p.count("CANARY"), 0, "a value was echoed");
+    quit(p);
+    let m = model(&home, PW);
+    let acct = &m.iter().find(|e| e.0 == "acct").expect("acct").1;
+    let f = |k: &str, v: &str| (k.to_owned(), true, v.to_owned());
+    assert_eq!(
+        acct,
+        &vec![
+            f("username", "CANARY-e2e13-username"),
+            f("url", "CANARY-e2e13-url"),
+            f("note", "CANARY-e2e13-note"),
+            f("email", "CANARY-e2e13-email"),
+        ]
+    );
+}
+
+/// T-E2E-13: replacing an existing value always asks first, for every key
+/// and for `--gen`; the question names the stored key and the entry,
+/// escaped. Other field changes keep their own rules.
+#[test]
+fn t_e2e_13_replacing_any_value_always_asks_first() {
+    let home = seeded();
+    let before = std::fs::read(home.vault()).expect("vault");
+    let mut p = open(&home);
+    for no in ["", "n", "no", "Y please"] {
+        p.send("set site USER\n");
+        assert!(p.answer("Replace the value of \"user\" in \"site\"? [y/N] ", no));
+        assert!(p.expect("pwv: not confirmed; nothing was changed"));
+        assert!(p.expect(PROMPT));
+    }
+    p.send("set site password --gen --len 20\n");
+    assert!(p.answer(REPLACE_PASSWORD, "n"));
+    assert!(p.expect("pwv: not confirmed; nothing was changed"));
+    assert!(p.expect(PROMPT));
+    assert_eq!(std::fs::read(home.vault()).expect("vault"), before);
+    p.send("set site USER\n");
+    assert!(p.answer("Replace the value of \"user\" in \"site\"? [y/N] ", "y"));
+    hidden(&mut p, "carol");
+    assert!(p.expect(PROMPT));
+    p.send("set site password --gen --len 20\n");
+    assert!(p.answer(REPLACE_PASSWORD, "yes"));
+    assert!(p.expect(PROMPT));
+    // The question writes the name and the key through the sanitiser.
+    add(&mut p, "ev\u{202e}il", &[("k\u{2066}", "v")]);
+    p.send("set ev\u{202e}il k\u{2066}\n");
+    assert!(p.answer(
+        "Replace the value of \"k\\u{2066}\" in \"ev\\u{202e}il\"? [y/N] ",
+        "n"
+    ));
+    assert!(p.expect(PROMPT));
+    // `unset` keeps its question; `mv` and `mvfield` ask none.
+    p.send("unset site user\n");
+    assert!(p.answer("Remove the field? [y/N] ", "n"));
+    assert!(p.expect(PROMPT));
+    run(&mut p, "mvfield site password Passphrase");
+    run(&mut p, "mvfield site user Passphrase");
+    assert!(p.saw("the entry already has a field with that key"));
+    run(&mut p, "mv site site2");
+    quit(p);
+    let m = model(&home, PW);
+    let site = &m.iter().find(|e| e.0 == "site2").expect("site2").1;
+    assert_eq!(site.len(), 2);
+    assert_eq!(site[0], ("user".into(), true, "carol".into()));
+    assert_eq!((site[1].0.as_str(), site[1].1), ("Passphrase", true));
+    assert_eq!(site[1].2.len(), 20, "the generated value was stored");
+    let evil = &m.iter().find(|e| e.0 == "ev\u{202e}il").expect("evil").1;
+    assert_eq!(evil, &vec![("k\u{2066}".into(), true, "v".into())]);
+}
+
+/// T-E2E-13: the removed `typed` answer and `--sensitive` and `--plain`
+/// options are refused, and so is `copy` without a field (the usage
+/// error), in a session and one-shot, before any prompt.
+#[test]
+fn t_e2e_13_removed_options_and_copy_without_a_field_are_refused() {
+    let home = seeded();
+    let before = std::fs::read(home.vault()).expect("vault");
+    let mut p = open(&home);
+    for line in [
+        "set site note --sensitive",
+        "set site note --plain",
+        "set site password --gen --sensitive",
+        "set site note --plain --sensitive",
+    ] {
+        run(&mut p, line);
+    }
+    assert_eq!(p.count("pwv: unknown option for this command"), 4);
+    run(&mut p, "copy site");
+    assert!(p.saw("pwv: missing argument"));
+    assert_eq!(p.count("Again: "), 0, "a value was asked for");
+    quit(p);
+    assert_eq!(std::fs::read(home.vault()).expect("vault"), before);
+    for (args, want) in [
+        (&["copy", "site"][..], "pwv: missing argument"),
+        (
+            &["set", "site", "note", "--plain"],
+            "pwv: unknown option for this command",
+        ),
+        (
+            &["set", "site", "note", "--sensitive"],
+            "pwv: unknown option for this command",
+        ),
+    ] {
+        let mut p = home.spawn(args);
+        assert!(p.expect(want));
+        assert_eq!(p.exit_code(), Some(1));
+        assert!(!p.saw("Master password"), "refused before the prompt");
+    }
+    // In `add`, `typed` is an unknown answer; the field is asked again.
+    let mut p = open(&home);
+    p.send("add shop\n");
+    assert!(p.answer("Field key (. to finish): ", "user"));
+    assert!(p.answer(HOW, "typed"));
+    assert!(p.expect("pwv: answer hidden or gen [options]"));
+    assert!(p.answer("Field key (. to finish): ", "user"));
+    assert!(p.answer(HOW, ""));
+    hidden(&mut p, "bob");
+    assert!(p.answer("Field key (. to finish): ", "."));
+    assert!(p.expect(PROMPT));
+    quit(p);
+    let m = model(&home, PW);
+    let shop = &m.iter().find(|e| e.0 == "shop").expect("shop").1;
+    assert_eq!(shop, &vec![("user".into(), true, "bob".into())]);
+}
+
 // ---------------------------------------- T-CRY-2, T-STORE-5, T-STORE-9
 
 #[test]
@@ -934,7 +1104,10 @@ fn t_store_5_rollback_warning_no_exits_3_yes_continues() {
     let mut p = open(&home);
     for i in 0..3 {
         p.send("set site note\n");
-        assert!(p.answer("Value: ", &format!("v{i}")));
+        if i > 0 {
+            assert!(p.answer("Replace the value of \"note\" in \"site\"? [y/N] ", "y"));
+        }
+        hidden(&mut p, &format!("v{i}"));
         assert!(p.expect(PROMPT));
     }
     quit(p);
@@ -955,7 +1128,7 @@ fn t_store_5_rollback_warning_no_exits_3_yes_continues() {
     assert!(p.answer("Type yes to continue: ", "yes"));
     assert!(p.expect(PROMPT));
     p.send("set site note\n");
-    assert!(p.answer("Value: ", "after rollback"));
+    hidden(&mut p, "after rollback");
     assert!(p.expect(PROMPT));
     quit(p);
     let h =
@@ -968,7 +1141,10 @@ fn t_store_5_rollback_warning_no_exits_3_yes_continues() {
     let mut p = home.spawn(&["show", "site"]);
     assert!(p.answer("Master password: ", PW));
     assert!(p.answer("Type yes to continue: ", "yes"));
-    assert!(p.expect("alice"), "the one-shot command lost its argument");
+    assert!(
+        p.expect("site\r\n  user\r\n"),
+        "the one-shot command lost its argument"
+    );
     assert_eq!(p.exit_code(), Some(0));
     assert!(!p.saw("no such entry"));
     let mut p = home.spawn(&["mv", "site", "renamed"]);
@@ -1013,7 +1189,7 @@ fn t_store_9_read_only_commands_never_write() {
         "ls",
         "ls si",
         "show site",
-        "copy site",
+        "copy site password",
         "gen",
         "gen --words 4",
         "doctor",
@@ -1039,7 +1215,7 @@ fn t_store_9_read_only_commands_never_write() {
     // Positive control: a mutating command does change the file.
     let mut p = open(&home);
     p.send("set site note\n");
-    assert!(p.answer("Value: ", "x"));
+    hidden(&mut p, "x");
     assert!(p.expect(PROMPT));
     quit(p);
     assert_ne!(stat(&home), before);
@@ -1058,8 +1234,9 @@ fn one_shot_commands_and_help() {
     assert!(!p.saw("Master password"), "help needs no vault");
     let mut p = home.spawn(&["show", "site"]);
     assert!(p.answer("Master password: ", PW));
-    assert!(p.expect(&format!("  password: {MASK}\r\n")));
+    assert!(p.expect("site\r\n  user\r\n  password\r\n"));
     assert_eq!(p.exit_code(), Some(0));
+    assert!(!p.saw("CANARY") && !p.saw("alice"), "show printed a value");
     let mut p = home.spawn(&["mv", "site", "new name"]);
     assert!(p.answer("Master password: ", PW));
     assert_eq!(p.exit_code(), Some(0));
@@ -1161,7 +1338,7 @@ fn copy_without_a_clipboard_fails_cleanly() {
         return; // with a display, tests/clip.rs covers `copy`
     }
     let home = seeded();
-    let mut p = home.spawn(&["copy", "site"]);
+    let mut p = home.spawn(&["copy", "site", "password"]);
     assert!(p.answer("Master password: ", PW));
     assert!(p.expect(if cfg!(feature = "clipboard") {
         "pwv: the clipboard is not available"

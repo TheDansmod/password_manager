@@ -9,7 +9,9 @@
 //! Invariants: no panic; the scratch half is empty after every import; an
 //! error leaves the live body byte-identical; an invalid body is refused
 //! as `Invalid`; the outcome (merged entries, or the error class) equals
-//! an independent oracle's; every merged entry is found through the index.
+//! an independent oracle's; every merged entry is found through the index;
+//! every merged field carries the legacy marker 1, whatever either body
+//! held (T-FMT-5).
 
 #![no_main]
 // `fuzz_target!` expands to a `File::create` (libfuzzer-sys debug output);
@@ -25,12 +27,13 @@ use std::collections::BTreeMap;
 #[global_allocator]
 static GLOBAL: pwv::alloc::ZeroizingAlloc = pwv::alloc::ZeroizingAlloc::new(true);
 
+/// (key, legacy marker, value).
 type Fields = Vec<(Vec<u8>, bool, Vec<u8>)>;
 type Map = BTreeMap<Vec<u8>, Fields>;
 
 fn entries(body: &[u8]) -> Option<Vec<(Vec<u8>, Fields)>> {
     let es = parse_body(body).ok()?;
-    let field = |f: pwv::format::FieldRef<'_>| (f.key.to_vec(), f.sensitive, f.value.to_vec());
+    let field = |f: pwv::format::FieldRef<'_>| (f.key.to_vec(), f.legacy_marker, f.value.to_vec());
     Some(
         es.map(|e| (e.name.to_vec(), e.fields.map(field).collect()))
             .collect(),
@@ -80,6 +83,10 @@ fn expected(live: &Map, input: &[u8], suffix: bool, cap: usize) -> Result<Map, E
     }
     if len_of(&out) + input.len() > cap {
         return Err(Error::Capacity);
+    }
+    // The merged body is emitted with the legacy marker 1 on every field.
+    for f in out.values_mut().flatten() {
+        f.1 = true;
     }
     Ok(out)
 }

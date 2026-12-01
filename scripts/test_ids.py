@@ -79,6 +79,8 @@ IDS = [
                         "t_fmt_3_truncated_body_at_every_offset")),
     ("T-FMT-4", "M2", t("tests/format_alloc.rs",
                         "t_fmt_4_hostile_headers_rejected_before_large_allocation")),
+    ("T-FMT-5", "0.1.0", t("tests/format.rs", "t_fmt_5_both_marker_values_parse_and_round_trip")
+     + t("tests/vault.rs", "t_fmt_5_vault_emits_the_legacy_marker_1_on_every_field")),
     # 14.3
     ("T-CRY-1", "M3", t("tests/crypto.rs", "t_cry_1_every_bit_flip_fails")),
     ("T-CRY-2", "M3", t("tests/crypto.rs", "t_cry_2_wrong_password_equals_damaged_payload")
@@ -134,11 +136,10 @@ IDS = [
                         "t_e2e_1_init_refuses_existing_vault")),
     ("T-E2E-2", "M7", t("tests/e2e.rs",
                         "t_e2e_2_missing_vault_names_init_and_creates_nothing")),
-    ("T-E2E-3", "M7", t("tests/e2e.rs", "t_e2e_3_ls_names_only_and_show_masks")),
+    ("T-E2E-3", "M7", t("tests/e2e.rs", "t_e2e_3_ls_and_show_print_no_values")),
     ("T-E2E-4", "M7", t("tests/e2e.rs",
                         "t_e2e_4_reveal_once_then_clears_screen_and_scrollback")),
     ("T-E2E-5", "M7", t("tests/e2e.rs", "t_e2e_5_add_and_set_errors_keep_the_session",
-                        "t_e2e_5_set_replacing_a_sensitive_value_needs_confirmation",
                         "t_e2e_5_overlong_password_line_is_rejected_not_truncated")),
     ("T-E2E-6", "M7", t("tests/e2e.rs", "t_e2e_6_idle_timeout_locks_and_exits_0")
      + t("tests/clip.rs", "t_e2e_6_idle_exit_clears_the_clipboard")),
@@ -153,6 +154,9 @@ IDS = [
      + t("tests/mig.rs", "t_mig_1_a_vault_larger_than_the_pipe_buffer_arrives_whole")),
     ("T-E2E-11", "M7", t("tests/e2e.rs", "t_e2e_11_passwd_then_only_the_new_password_opens")),
     ("T-E2E-12", "M7", t("tests/e2e.rs", "t_e2e_12_no_terminal_is_exit_4")),
+    ("T-E2E-13", "0.1.0", t("tests/e2e.rs", "t_e2e_13_every_value_is_read_hidden_twice",
+                            "t_e2e_13_replacing_any_value_always_asks_first",
+                            "t_e2e_13_removed_options_and_copy_without_a_field_are_refused")),
     # 14.8
     ("T-CLIP-1", "M7", t("tests/clip.rs", "t_clip_1_copy_sets_the_history_exclusion_hint")),
     ("T-CLIP-2", "M7", t("tests/clip.rs", "t_clip_2_clipboard_is_cleared_after_the_timeout")),
@@ -226,7 +230,8 @@ IDS = [
                         "t_mig_1_legacy_fixture_imports_the_expected_model_with_its_warning",
                         "t_mig_1_key_case_collision_and_invalid_entries_are_refused",
                         "t_mig_1_wrong_legacy_passphrase_imports_nothing",
-                        "t_mig_1_a_vault_larger_than_the_pipe_buffer_arrives_whole")),
+                        "t_mig_1_a_vault_larger_than_the_pipe_buffer_arrives_whole",
+                        "t_mig_1_script_writes_the_legacy_marker_1_on_every_field")),
     ("T-MIG-2", "M8", t("tests/mig.rs", "t_mig_2_malicious_pickle_aborts_and_creates_no_marker",
                         "t_mig_2_script_has_no_code_executing_parser")),
     ("T-MIG-3", "M8", t("tests/mig.rs", "t_mig_3_stdout_must_be_a_pipe")),

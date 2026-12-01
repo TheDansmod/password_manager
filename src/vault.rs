@@ -323,7 +323,7 @@ impl Item<'_> {
 /// The field change applied to one entry of a rewrite.
 enum Edit<'b> {
     None,
-    Set(&'b [u8], bool, &'b [u8]),
+    Set(&'b [u8], &'b [u8]),
     Unset(&'b [u8]),
     Rename(&'b [u8], &'b [u8]),
 }
@@ -394,7 +394,9 @@ fn rewrite<'b>(
 }
 
 /// Writes `items` (sorted) as a canonical body into `out`, applying `edit`
-/// to entry `at`. Returns the padded length.
+/// to entry `at`. Returns the padded length. Every body the model emits
+/// goes through here, and every field gets the legacy marker 1 (Section
+/// 7.2), whatever the source body held.
 fn emit(out: &mut [u8], items: &[Item<'_>], at: usize, edit: &Edit<'_>) -> Result<usize, Error> {
     let mut w = BodyWriter::new(out);
     for (i, it) in items.iter().enumerate() {
@@ -408,16 +410,16 @@ fn emit(out: &mut [u8], items: &[Item<'_>], at: usize, edit: &Edit<'_>) -> Resul
         let mut done = false;
         for f in it.src.iter().flat_map(|e| e.fields.clone()) {
             let r = match edit {
-                _ if !hit(f.key) => w.field(f.key, f.sensitive, f.value),
-                Edit::Set(_, s, v) => w.field(f.key, *s, v),
-                Edit::Rename(_, new) => w.field(new, f.sensitive, f.value),
+                _ if !hit(f.key) => w.field(f.key, true, f.value),
+                Edit::Set(_, v) => w.field(f.key, true, v),
+                Edit::Rename(_, new) => w.field(new, true, f.value),
                 Edit::Unset(_) | Edit::None => Ok(()),
             };
             r.map_err(user)?;
             done |= hit(f.key);
         }
-        if let (Edit::Set(k, s, v), true, false) = (edit, i == at, done) {
-            w.field(k, *s, v).map_err(user)?;
+        if let (Edit::Set(k, v), true, false) = (edit, i == at, done) {
+            w.field(k, true, v).map_err(user)?;
         }
     }
     w.finish().map_err(user)
@@ -531,20 +533,14 @@ impl<'a> Model<'a> {
         self.adopt(r)
     }
 
-    /// `set`: replaces the value and flag of the field matching `key` (ASCII
+    /// `set`: replaces the value of the field matching `key` (ASCII
     /// case-insensitive; its position and spelling are kept), or appends a
     /// new field.
     ///
     /// # Errors
     /// [`Error::Invalid`] (key and value rules, 64 fields);
     /// [`Error::NoEntry`]; [`Error::Capacity`].
-    pub fn set(
-        &mut self,
-        name: &[u8],
-        key: &[u8],
-        sensitive: bool,
-        value: &[u8],
-    ) -> Result<(), Error> {
+    pub fn set(&mut self, name: &[u8], key: &[u8], value: &[u8]) -> Result<(), Error> {
         format::check_key(key, 0).map_err(Error::Invalid)?;
         format::check_value(value, 0).map_err(Error::Invalid)?;
         let r = rewrite(self.live.expose(), &mut self.scratch, &mut |it| {
@@ -556,7 +552,7 @@ impl<'a> Model<'a> {
             if f.is_none() && n >= usize::from(format::MAX_FIELDS) {
                 return Err(Error::Invalid(format::Error::FieldCount(0)));
             }
-            Ok((i, Edit::Set(key, sensitive, value)))
+            Ok((i, Edit::Set(key, value)))
         });
         self.adopt(r)
     }

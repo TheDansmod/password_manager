@@ -60,7 +60,7 @@ The design defends confidentiality and integrity of the vault against the advers
 - **G4 (memory hygiene).** Invariant M holds (Section 5).
 - **G5 (durability).** Every committed change survives crash and power loss once the save call returns. Five prior versions are retained.
 - **G6 (no unsafe parsing).** No input file is interpreted by any parser capable of executing code. All parsers are total functions that return an error and never panic, as established by fuzzing.
-- **G7 (minimal exposure in the UI).** Secrets are never displayed unless explicitly requested, and clipboard copies expire.
+- **G7 (minimal exposure in the UI).** No stored value is ever displayed except by `reveal`, an explicit request for one field; and clipboard copies expire.
 
 ## 3. Design principles, simplicity, dependency policy
 
@@ -386,9 +386,11 @@ The file length must equal exactly 200 + L. The reader checks the length against
 | --- | --- | --- |
 | `key_len` | u8 | 1 – 64 |
 | `key` | `key_len` | UTF-8; no controls; unique within its entry under ASCII case-folding |
-| `flags` | u8 | bit 0 = sensitive; bits 1–7 = 0 |
+| `flags` | u8 | bit 0 = legacy marker (0 or 1); bits 1–7 = 0 |
 | `value_len` | u16 | 0 – 4,096 |
 | `value` | `value_len` | UTF-8; no controls except LF (0x0A) |
+
+Bit 0 of `flags`, the legacy marker, once marked a field as sensitive and has no meaning now; both values stay valid, so the set of valid files is unchanged. Writers set it to 1, nothing above `format` reads it, and `format` keeps the parsed bit only so that a parsed body is written back byte-identically.
 
 A *control* is a character of Unicode general category Cc: C0, DEL, and C1 (Rust's `char::is_control`). *Whitespace* is the Unicode `White_Space` property. Case-folding of keys is ASCII-only (A–Z to a–z). Bidirectional controls such as U+202E are valid content; `term::sanitize` makes them visible (Section 9.3).
 
@@ -506,11 +508,11 @@ Read-only commands (`ls`, `show`, `reveal`, `copy`, `gen` without storing) never
 | --- | --- | --- | --- |
 | `init [--kdf-memory MiB] [--kdf-time t]` | Create a vault | Yes | Refuses if the vault exists; password twice; strength policy (Section 6.5); offers a generated passphrase |
 | `ls [pattern]` | List entry names containing `pattern` (Unicode-aware case-insensitive substring) | No | Names only; never values (B10) |
-| `show <name>` | Show all fields | No | Sensitive values masked as a fixed 8 bullets, so length is not leaked (S6) |
+| `show <name>` | Print the entry name, then one line per field with its key only (`  <key>`) | No | Never prints any part of any value, so neither content nor length leaks (S6) |
 | `reveal <name> <field>` | Print one value, wait for Enter, then clear screen and scrollback | No | Explicit per-field request only |
-| `copy <name> [field]` | Copy to clipboard with expiry; the default field is the first sensitive field | No | Section 11.3 (S7) |
-| `add <name>` | Guided creation: repeatedly prompt for key, then value (`typed`, `hidden`, or `gen [opts]`); `.` finishes | Yes | Refuses an existing name; warns on a case-insensitive near-duplicate; refuses duplicate keys and shows the prompt again (B3, B6) |
-| `set <name> <field> [--gen [opts]] [--sensitive or --plain]` | Create or replace one field | Yes | Replacing a sensitive value requires confirmation; hidden input is entered twice |
+| `copy <name> <field>` | Copy one field's value to the clipboard with expiry | No | The field is required: there is no default field; with one argument, the usage error. Section 11.3 (S7) |
+| `add <name>` | Guided creation: repeatedly `Field key (. to finish): `, then `Value: hidden or gen [options]? [hidden] `. `hidden` (or Enter) reads the value with echo off, twice (`Value: `, `Again: `); `gen [opts]` generates it; `.` finishes | Yes | Refuses an existing name; warns on a case-insensitive near-duplicate; refuses duplicate keys, any other answer, and a mismatch of the two entries, and asks for the field again (B3, B6) |
+| `set <name> <field> [--gen [opts]]` | Create or replace one field | Yes | If the field exists, always asks `Replace the value of "<key>" in "<name>"? [y/N] ` (the stored key and the name, sanitised); then the value is read with echo off, twice, or generated with `--gen`. A mismatch changes nothing. With `--gen`, the value is generated (and its entropy printed) before the question, because the answer is read into the slot that holds the options; it is stored only after `y` or `yes` |
 | `unset <name> <field>` | Remove a field | Yes | Confirmation |
 | `mv <old> <new>` | Rename an entry | Yes | Refuses if `new` exists (B4) |
 | `mvfield <name> <old> <new>` | Rename a field key | Yes | Refuses if `new` exists in the entry (B4) |
@@ -531,7 +533,6 @@ The `gen` options `--len`, `--classes`, `--symbols`, `--no-ambiguous`, `--words`
 
 - All prompts and all output go to `/dev/tty`, never to fd 0 or fd 1. This is why `import` can read data from a stdin pipe while still prompting on the terminal.
 - **Tokenizer:** arguments separated by spaces and tabs, double quotes for names containing spaces, and backslash escapes only for `\"` and `\\`, inside and outside quotes. Any other backslash sequence is an error, never silently accepted. A quote may start or end inside an argument (`a"b c"d` is `ab cd`), and `""` is an empty argument. At most 24 arguments. A bare `--` ends the options, so that a name starting with `--` (possible through `import`) can be addressed. A line is tokenized in place in the `Input` slot: quotes and escapes are removed by moving bytes towards the front, and arguments are byte ranges into the slot. The arguments of a one-shot command come from the shell and are used as given, not tokenized again. The tokenizer is fuzzed (T-FUZZ).
-- **Default sensitivity:** a field is marked sensitive if its key, compared case-insensitively, is one of `password`, `passphrase`, `pin`, `secret`, `otp`, `totp`, `cvv`, `token`, `api key`, `recovery codes`, if its value was generated, or if it was sensitive before; in `add`, choosing `hidden` input makes it sensitive. Users override with `--sensitive` or `--plain`.
 - **Display sanitisation:** every name, key, and value printed is passed through `term::sanitize`. It renders C0 controls and DEL as `\xNN` (so LF in a value is shown as `\x0a`), C1 controls and the bidirectional overrides U+202A–U+202E and U+2066–U+2069 as `\u{NNNN}`, and a byte that is not UTF-8 as `\xNN`. This prevents terminal-escape injection and display spoofing from imported data. A backslash is not escaped, so that `reveal` shows a password exactly; a value containing the text `\x1b` looks like an escaped ESC, which allows no injection.
 - **Signals:** a minimal `sigaction` handler for SIGINT, SIGTERM, SIGHUP, and SIGQUIT only sets an atomic flag. It is installed without `SA_RESTART`, so a blocking read returns at once. SIGINT cancels the current command and returns to the prompt (a guided `add` is undone without a save). The others, and end of input (Ctrl-D), trigger an orderly exit with code 0: clear clipboard, restore `termios`, wipe, exit. `termios` is also restored by a `Drop` guard.
 - **Idle timeout:** enforced at every prompt, one-shot commands included. On expiry: clear clipboard, wipe, print "Locked after N s without input.", and exit with code 0.
@@ -624,8 +625,7 @@ All interaction passes through two small modules. `term` owns `/dev/tty`, and `c
 - A secret is written directly from its slot in at most three calls: prefix, value, suffix. It is never concatenated into a heap buffer.
 - `sanitize` (Section 9.3) is applied to everything derived from vault content. Sanitising a secret writes escape sequences chunk by chunk from the slot, again without an intermediate copy.
 - `clear_screen` writes `ESC[H ESC[2J ESC[3J`. `ESC[3J`, which clears scrollback, is honoured by most modern emulators. Section 18 notes the exceptions.
-- Masking prints a constant 8 bullets, independent of value length.
-- Styling uses bold for names and dim for masked values. It is emitted only if the TTY is a real terminal, `TERM` ≠ `dumb`, and `NO_COLOR` is unset.
+- Styling uses bold for entry names. It is emitted only if the TTY is a real terminal, `TERM` ≠ `dumb`, and `NO_COLOR` is unset.
 
 ### 11.3 `clip`: copy with expiry
 
@@ -667,7 +667,7 @@ Every finding from the audit of the predecessor program maps to a design element
 | Generator bias | Two-stage rejection; exact uniformity | 10.2 | T-GEN-1, T-GEN-2, T-GEN-5 |
 | S4 weak, rigid KDF | Argon2id 256 MiB, t = 3; parameters in authenticated header | 6.1, 6.4, 7.1 | T-KAT-1, T-CRY-5, T-FMT-4 |
 | S5 master-password strength | Twice-entered; at least 16 characters and a built-in estimate ≥ 10¹⁴ guesses, or generated passphrase | 6.5 | T-E2E-1 |
-| S6 plaintext display | Fixed-width masking; explicit `reveal`; screen and scrollback clearing | 9.2, 11.2 | T-E2E-3, T-E2E-4 |
+| S6 plaintext display | `show` prints keys only, no value ever; every value is entered hidden, twice; explicit `reveal`; screen and scrollback clearing | 9.2, 11.2 | T-E2E-3, T-E2E-4, T-E2E-13 |
 | S7 clipboard persistence | Expiry; clear-if-unchanged; history-exclusion hint; clear before drop | 11.3 | T-CLIP-1–4 |
 | S8 NTFS location | `statfs` refusal of foreign filesystems; mode and owner checks; XDG paths | 8.1, 8.2 | T-STORE-1 |
 | S9 no auto-lock | `poll`-based idle timeout | 11.1 | T-E2E-6 |
@@ -684,11 +684,11 @@ Every finding from the audit of the predecessor program maps to a design element
 | B3 `break` commits a partial entry | `add` refuses duplicate keys and prompts again | 9.2 | T-E2E-5 |
 | B4 silent overwrite on rename | `mv` and `mvfield` refuse collisions; state unchanged on error | 9.2 | T-VAULT-2 |
 | B5 abort on invalid key | Error message; session continues | 9.3 | T-E2E-5 |
-| B6 inconsistent overwrite | One rule: `add` refuses, `set` confirms replacement of sensitive values | 9.2 | T-VAULT-1 |
+| B6 inconsistent overwrite | One rule: `add` refuses, `set` always confirms replacing a value | 9.2 | T-VAULT-1, T-E2E-13 |
 | B7 escaped prompts | No markup library; one sanitiser | 9.3 | T-E2E-8 |
 | B8 unhandled exceptions | `Result` everywhere; signal handling; defined exit codes | 9.3 | T-E2E-6, T-E2E-7, T-FUZZ-\* |
 | B9 word-list loading | Embedded list with pinned digest | 10.3 | T-GEN-6 |
-| B10 empty search dumps secrets | `ls` prints names only | 9.2 | T-E2E-3 |
+| B10 empty search dumps secrets | `ls` prints names only; `show` prints keys only | 9.2 | T-E2E-3 |
 | E1 hidden global | Explicit `Session` context passed by reference; no `static mut` and no lazy globals except the allocator | 4 | T-ENG-3 |
 | E2 hard-coded paths | XDG defaults and overrides | 8.1 | T-STORE-1 |
 | E3 no rotation | `passwd` rotates salt and DEK | 6.3 | T-CRY-4 |
@@ -716,6 +716,7 @@ The test suite is the specification's enforcement mechanism. Fourteen families o
 | T-FMT-2 | One targeted test per constraint in Section 7: unsorted names, duplicate names, case-folded duplicate keys, bad UTF-8, each forbidden control class, non-zero padding, non-minimal padding, trailing bytes, every length field at 0, at max, at max + 1 | Each rejected with the specific error variant |
 | T-FMT-3 | Truncate a valid file and a valid body at every byte offset | Error, never panic |
 | T-FMT-4 | Header with extreme `kdf_m_kib` (0, 2³² − 1), `payload_len` ≥ file size, and `payload_len` near u32::MAX | Rejected before any allocation larger than 64 KiB (asserted with a counting allocator in tests) |
+| T-FMT-5 | Bodies whose fields carry the legacy marker 0, 1, and both; a `vault` rewrite by every operation of a body with marker 0; an `import` of a body with marker 0 | All parse and round-trip byte-identically in `format`; every body `vault` emits has marker 1 on every field |
 
 ### 14.3 Cryptography (`crypto`)
 
@@ -757,7 +758,7 @@ The test suite is the specification's enforcement mechanism. Fourteen families o
 
 | ID | Test | Pass criterion |
 | --- | --- | --- |
-| T-VAULT-1 | Model-based testing: `proptest` generates sequences of up to 200 operations (`add`, `set`, `unset`, `mv`, `mvfield`, `rm`, `import`) with adversarial names and values (Unicode, limit lengths, near-duplicates). Apply them to the implementation and to a reference `BTreeMap`; compare after every operation; save and reopen every 10 operations | Always equal |
+| T-VAULT-1 | Model-based testing: `proptest` generates sequences of up to 200 operations (`add`, `set`, `unset`, `mv`, `mvfield`, `rm`, `import`) with adversarial names and values (Unicode, limit lengths, near-duplicates). Apply them to the implementation and to a reference `BTreeMap`; compare after every operation, legacy markers included (after any successful operation, every marker is 1); save and reopen every 10 operations | Always equal |
 | T-VAULT-2 | Every colliding `mv`, `mvfield`, `add`, or `import` | Returns `Err`; model and file byte-identical to before |
 
 ### 14.7 End-to-end, through a PTY (`expectrl`)
@@ -766,9 +767,9 @@ The test suite is the specification's enforcement mechanism. Fourteen families o
 | --- | --- | --- |
 | T-E2E-1 | `init`: weak password refused; mismatch refused; generated passphrase accepted | Exact behaviour; typed password never visible in the captured screen |
 | T-E2E-2 | Any command with a missing vault | Error naming `pwv init`; nothing created |
-| T-E2E-3 | `ls` and `show` | `ls` prints names only; `show` prints 8 bullets for sensitive values whatever their length |
+| T-E2E-3 | A vault whose fields `username`, `password`, and `note` hold distinct canaries: `ls` and `show`, in a session and one-shot | `ls` prints names only; `show` prints every key and none of the canaries, in the raw PTY byte stream, and no masking bullets |
 | T-E2E-4 | `reveal` | Value appears once; after Enter the emitted bytes include `ESC[2J ESC[3J` |
-| T-E2E-5 | `add` and `set` with duplicate keys, invalid keys, over-length input | Error; prompt shown again; session continues |
+| T-E2E-5 | `add` and `set` with duplicate keys, invalid keys, over-length input, an unknown answer (`typed` included) | Error; prompt shown again; session continues |
 | T-E2E-6 | Idle for timeout + 1 s | Process exits with code 0, the locked message, and a cleared clipboard |
 | T-E2E-7 | SIGINT at a prompt; SIGTERM, SIGHUP, SIGQUIT mid-session | SIGINT cancels the command; the others exit cleanly; `stty -a` afterwards matches the saved state |
 | T-E2E-8 | Entry named with ESC, BEL, and U+202E. The format refuses every control character in a name or key, so ESC and BEL are given as input that must be refused; U+202E, U+2066, and U+202A are stored in a name, a key, and a value | ESC and BEL refused and never written raw to the terminal; the stored characters displayed as visible escapes; the terminal title is unchanged |
@@ -776,6 +777,7 @@ The test suite is the specification's enforcement mechanism. Fourteen families o
 | T-E2E-10 | `import` from a valid pipe, an invalid pipe, and a TTY stdin | Merge; precise refusal; refusal |
 | T-E2E-11 | `passwd`, then reopen with the new password | Opens; old password fails |
 | T-E2E-12 | stdin or stdout redirected and `/dev/tty` unavailable (`setsid` without a controlling TTY) | Exit code 4 |
+| T-E2E-13 | `add` and `set` of every kind of key; a mismatch of the two entries; replacing an existing field, with and without `--gen`; the `typed` answer, `--sensitive`, `--plain`; `copy <name>` without a field | Every value is read with echo off, twice; a mismatch is refused and asked again; replacing always asks first; the removed answer and options are refused; `copy` without a field gives the usage error |
 
 ### 14.8 Clipboard (X11 via Xvfb in CI)
 

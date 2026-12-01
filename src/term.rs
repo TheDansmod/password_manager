@@ -11,10 +11,6 @@ use crate::sys::{self, Errno, Signal};
 use core::time::Duration;
 use std::os::fd::{AsFd, OwnedFd};
 
-/// The fixed mask for a sensitive value: 8 bullets, whatever its length
-/// (Section 11.2, S6).
-pub const MASK: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
-
 /// A terminal failure or event. Messages are fixed and never echo input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -98,8 +94,8 @@ impl Term {
         sanitize(bytes, &mut |chunk| self.write(chunk));
     }
 
-    /// Writes an ANSI style sequence if styling is enabled: `1` bold, `2`
-    /// dim, `0` reset.
+    /// Writes an ANSI style sequence if styling is enabled: `1` bold, `0`
+    /// reset.
     pub fn style(&self, code: u8) {
         if self.color {
             self.write(&[0x1b, b'[', b'0' + code % 10, b'm']);

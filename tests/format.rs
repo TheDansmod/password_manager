@@ -1,7 +1,9 @@
 //! Format tests (spec Section 14.2): T-FMT-1 (round-trip properties),
 //! T-FMT-2 (one targeted test per constraint), T-FMT-3 (truncation), plus
-//! header layout, writer, and fuzz-corpus checks. T-FMT-4 lives in
-//! `tests/format_alloc.rs`, which needs its own counting allocator.
+//! header layout, writer, and fuzz-corpus checks; the `format` half of
+//! T-FMT-5 (the legacy marker; the `vault` half is in `tests/vault.rs`).
+//! T-FMT-4 lives in `tests/format_alloc.rs`, which needs its own counting
+//! allocator.
 //!
 //! Test data here is synthetic, so ordinary `String`/`Vec` are fine.
 
@@ -18,6 +20,7 @@ static GLOBAL: pwv::alloc::ZeroizingAlloc = pwv::alloc::ZeroizingAlloc::new(true
 
 // ---------------------------------------------------------------- helpers
 
+/// (key, legacy marker, value).
 type Field = (String, bool, String);
 type Model = Vec<(String, Vec<Field>)>;
 
@@ -55,7 +58,7 @@ fn parse(b: &[u8]) -> Result<Model, Error> {
         .map(|e| {
             let fields = e
                 .fields
-                .map(|f| (s(f.key), f.sensitive, s(f.value)))
+                .map(|f| (s(f.key), f.legacy_marker, s(f.value)))
                 .collect();
             (s(e.name), fields)
         })
@@ -988,6 +991,31 @@ fn writer_capacity_and_misuse() {
     w.field(b"k", false, b"v").expect("fits");
     w.entry(b"e").expect("fits");
     assert!(w.finish().is_err());
+}
+
+// ---------------------------------------------------------------- T-FMT-5
+
+/// T-FMT-5 (`format` half): field flag bit 0, the legacy marker, may be 0
+/// or 1 in any mix. Both parse, `format` reports the bit as it is, and
+/// writing the parsed fields back gives the same bytes.
+#[test]
+fn t_fmt_5_both_marker_values_parse_and_round_trip() {
+    for flags in [[0, 0], [1, 1], [0, 1], [1, 0]] {
+        let body = one_entry(
+            b"e",
+            &[
+                rec_field(b"a", flags[0], b"x"),
+                rec_field(b"b", flags[1], b""),
+            ],
+        );
+        let m = parse(&body).expect("both marker values are valid");
+        assert_eq!(
+            m[0].1.iter().map(|f| u8::from(f.1)).collect::<Vec<_>>(),
+            flags,
+            "the parsed marker is the stored bit"
+        );
+        assert_eq!(serialize(&m).expect("serialize"), body, "{flags:?}");
+    }
 }
 
 // ---------------------------------------------------------------- T-FMT-3

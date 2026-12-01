@@ -6,6 +6,19 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- All values are hidden: `show` prints an entry's field keys only, and
+  `reveal` is the only command that displays a value.
+- `copy` needs a field: `copy <name> <field>`.
+- All values are entered hidden, twice, in `add` and `set`, unless
+  generated; `set` asks before it replaces any existing value.
+
+### Removed
+
+- The `--sensitive` and `--plain` options of `set`, and the `typed` answer
+  of `add`.
+
 ## [0.1.0-rc.2] - 2026-11-20
 
 No user-visible changes from 0.1.0-rc.1.

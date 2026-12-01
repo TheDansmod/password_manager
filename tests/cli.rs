@@ -1,6 +1,5 @@
 //! Pure parts of `cli` and `term` (M7): the tokenizer, the command and
-//! option parsers, display sanitisation, default sensitivity, `ls`
-//! matching, the master-password strength estimate, `doctor`'s checks, and
+//! option parsers, display sanitisation, `ls` matching, the master-password strength estimate, `doctor`'s checks, and
 //! the exit codes. Also the seed corpora of T-FUZZ-4 and T-FUZZ-5, and the
 //! truncation tests the Section 15.5 checklist asks for.
 //!
@@ -9,9 +8,8 @@
 use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 use pwv::cli::{
-    Args, COMMANDS, Facts, MAX_ARGS, MIN_PASSWORD_BITS, Status, Swap, contains_ci,
-    default_sensitive, doctor_report, gen_exit_code, gen_policy, parse_command, strength_bits,
-    swap_kind, tokenize, weakness,
+    Args, COMMANDS, Facts, MAX_ARGS, MIN_PASSWORD_BITS, Status, Swap, contains_ci, doctor_report,
+    gen_exit_code, gen_policy, parse_command, strength_bits, swap_kind, tokenize, weakness,
 };
 use pwv::r#gen::{self, Policy};
 use pwv::term::{is_unsafe, sanitize};
@@ -299,12 +297,12 @@ fn command_parser_arity_for_every_command() {
 #[test]
 fn command_parser_options_anywhere_and_double_dash() {
     let (name, pos, buf, cmd) =
-        parse("set --gen site --len 24 password --sensitive").expect("valid");
+        parse("set --gen site --len 24 password --no-ambiguous").expect("valid");
     assert_eq!(
         (name.as_str(), pos),
         ("set", vec!["site".into(), "password".into()])
     );
-    assert!(cmd.has("--gen") && cmd.has("--sensitive") && !cmd.has("--plain"));
+    assert!(cmd.has("--gen") && cmd.has("--no-ambiguous") && !cmd.has("--classes"));
     assert_eq!(cmd.opt(&buf, "--len"), Some(&b"24"[..]));
     assert_eq!(
         cmd.opt(&buf, "--gen"),
@@ -442,44 +440,7 @@ fn exit_codes_for_generator_errors() {
     }
 }
 
-// --------------------------------------------- sensitivity and matching
-
-#[test]
-fn default_sensitive_keys() {
-    for key in [
-        "password",
-        "passphrase",
-        "pin",
-        "secret",
-        "otp",
-        "totp",
-        "cvv",
-        "token",
-        "api key",
-        "recovery codes",
-        "PASSWORD",
-        "Api Key",
-        "Recovery Codes",
-        "PiN",
-    ] {
-        assert!(default_sensitive(key.as_bytes()), "{key}");
-    }
-    for key in [
-        "user",
-        "url",
-        "note",
-        "passwords",
-        "pass word",
-        "apikey",
-        "api  key",
-        " pin",
-        "pin ",
-        "",
-        "p\u{131}n",
-    ] {
-        assert!(!default_sensitive(key.as_bytes()), "{key:?}");
-    }
-}
+// --------------------------------------------------------- matching
 
 #[test]
 fn ls_matching_is_a_unicode_case_insensitive_substring() {
@@ -960,7 +921,7 @@ fn corpus_seeds() -> Vec<(&'static str, &'static str, Vec<u8>)> {
             "fuzz_tokenizer",
             "seed-set-gen",
             line(
-                "set site password --gen --len 24 --classes luds --symbols \"!#%\" --no-ambiguous --sensitive",
+                "set site password --gen --len 24 --classes luds --symbols \"!#%\" --no-ambiguous",
             ),
         ),
         (

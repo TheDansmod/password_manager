@@ -370,29 +370,7 @@ pub fn gen_policy<'b>(cmd: &Cmd, buf: &'b [u8]) -> Result<Policy<'b>, &'static s
     })
 }
 
-// ---- Pure helpers: matching, default sensitivity, password strength.
-
-/// Keys whose fields are sensitive by default (Section 9.3).
-const SENSITIVE_KEYS: [&str; 10] = [
-    "password",
-    "passphrase",
-    "pin",
-    "secret",
-    "otp",
-    "totp",
-    "cvv",
-    "token",
-    "api key",
-    "recovery codes",
-];
-
-/// Whether a field with this key is sensitive by default.
-#[must_use]
-pub fn default_sensitive(key: &[u8]) -> bool {
-    SENSITIVE_KEYS
-        .iter()
-        .any(|k| k.as_bytes().eq_ignore_ascii_case(key))
-}
+// ---- Pure helpers: matching, password strength.
 
 /// The characters of `s`, lower-cased (Unicode), without allocating.
 fn folded(s: &str) -> impl Iterator<Item = char> + '_ {
@@ -995,14 +973,15 @@ impl Session<'_> {
     }
 
     /// Reads a hidden value twice into `Input`. The first entry waits in
-    /// the vault's scratch half and is compared in constant time.
+    /// the vault's scratch half and is compared in constant time. Every
+    /// value that is not generated is entered this way (Section 9.2).
     fn hidden_twice(&mut self) -> Result<(), Fail> {
-        self.prompt("Value (hidden): ", To::Input, true)?;
+        self.prompt("Value: ", To::Input, true)?;
         let Some(v) = self.vault.as_mut() else {
             return Err(no_vault());
         };
         park(v.model.scratch(), self.input.expose())?;
-        let read = self.prompt("Repeat: ", To::Input, true);
+        let read = self.prompt("Again: ", To::Input, true);
         let Some(v) = self.vault.as_mut() else {
             return Err(no_vault());
         };
@@ -1286,17 +1265,11 @@ fn cmd_show(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
     ses.term.write_sanitized(e.name);
     ses.term.style(0);
     ses.term.write(b"\n");
+    // Keys only: no part of any value is ever shown here (G7); `reveal`
+    // is the only command that prints a stored value.
     for f in e.fields {
         ses.term.write(b"  ");
         ses.term.write_sanitized(f.key);
-        ses.term.write(b": ");
-        if f.sensitive {
-            ses.term.style(2);
-            ses.term.write(term::MASK.as_bytes());
-            ses.term.style(0);
-        } else {
-            ses.term.write_sanitized(f.value);
-        }
         ses.term.write(b"\n");
     }
     Ok(())
@@ -1324,11 +1297,8 @@ fn cmd_copy(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
         .model
         .get(cmd.arg(buf, 0).unwrap_or_default())
         .ok_or(vault::Error::NoEntry)?;
-    let f = match cmd.arg(buf, 1) {
-        Some(key) => field(&e, key),
-        None => e.fields.clone().find(|f| f.sensitive),
-    };
-    let f = f.ok_or(vault::Error::NoField)?;
+    let key = cmd.arg(buf, 1).unwrap_or_default();
+    let f = field(&e, key).ok_or(vault::Error::NoField)?;
     ses.clip.copy(f.value, &mut ses.clip_slot)?;
     ses.copied()
 }
@@ -1358,40 +1328,28 @@ fn add_field(ses: &mut Session<'_>) -> Result<bool, Fail> {
     if field(&e, ses.pw2.expose()).is_some() {
         return Err(vault::Error::FieldExists.into());
     }
-    let secret = default_sensitive(ses.pw2.expose());
-    let ask = if secret {
-        "Value: typed, hidden, or gen [options]? [hidden] "
-    } else {
-        "Value: typed, hidden, or gen [options]? [typed] "
-    };
-    ses.prompt(ask, To::Input, false)?;
+    ses.prompt(
+        "Value: hidden or gen [options]? [hidden] ",
+        To::Input,
+        false,
+    )?;
     let args = tokenize(ses.input.expose_mut()).map_err(user)?;
-    let default: &[u8] = if secret { b"hidden" } else { b"typed" };
-    let mode = args.get(ses.input.expose(), 0).unwrap_or(default);
-    let (generated, sensitive) = match mode {
+    let generated = match args.get(ses.input.expose(), 0).unwrap_or(b"hidden") {
         b"gen" => {
             let cmd = parse_command(ses.input.expose(), &args).map_err(user)?;
             ses.generate(&cmd)?;
-            (true, true)
+            true
         }
         b"hidden" => {
             ses.hidden_twice()?;
-            (false, true)
+            false
         }
-        b"typed" => {
-            ses.prompt("Value: ", To::Input, false)?;
-            (false, secret)
-        }
-        _ => return Err(user("answer typed, hidden, or gen [options]")),
+        _ => return Err(user("answer hidden or gen [options]")),
     };
     let value = if generated { &ses.r#gen } else { &ses.input };
     let v = ses.vault.as_mut().ok_or_else(no_vault)?;
-    v.model.set(
-        ses.pw1.expose(),
-        ses.pw2.expose(),
-        sensitive,
-        value.expose(),
-    )?;
+    v.model
+        .set(ses.pw1.expose(), ses.pw2.expose(), value.expose())?;
     Ok(false)
 }
 
@@ -1436,39 +1394,33 @@ fn cmd_set(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
     park(&mut ses.pw2, cmd.arg(buf, 1).unwrap_or_default())?;
     let generated = cmd.has("--gen");
     let gen_options = cmd.spec.flags.iter().take(6).any(|f| cmd.has(f.0));
-    if (gen_options && !generated) || (cmd.has("--sensitive") && cmd.has("--plain")) {
-        return Err(user(
-            "generation options need --gen; --sensitive excludes --plain",
-        ));
+    if gen_options && !generated {
+        return Err(user("generation options need --gen"));
     }
     format::check_key(ses.pw2.expose(), 0).map_err(vault::Error::Invalid)?;
+    // Generated first: the options are read from `Input`, which the
+    // question below overwrites. Nothing is stored before the answer.
     if generated {
         ses.generate(cmd)?;
     }
     let v = ses.vault.as_ref().ok_or_else(no_vault)?;
     let e = v.model.get(ses.pw1.expose()).ok_or(vault::Error::NoEntry)?;
-    let was_sensitive = field(&e, ses.pw2.expose()).is_some_and(|f| f.sensitive);
-    let sensitive = !cmd.has("--plain")
-        && (cmd.has("--sensitive")
-            || generated
-            || was_sensitive
-            || default_sensitive(ses.pw2.expose()));
-    if was_sensitive {
-        ses.confirm("Replace the sensitive value? [y/N] ")?;
+    // Replacing any value asks first. The question names the stored key
+    // and the entry, written from the model, never formatted (S-2).
+    if let Some(f) = field(&e, ses.pw2.expose()) {
+        ses.term.write(b"Replace the value of \"");
+        ses.term.write_sanitized(f.key);
+        ses.term.write(b"\" in \"");
+        ses.term.write_sanitized(e.name);
+        ses.confirm("\"? [y/N] ")?;
     }
-    if !generated && sensitive {
+    if !generated {
         ses.hidden_twice()?;
-    } else if !generated {
-        ses.prompt("Value: ", To::Input, false)?;
     }
     let value = if generated { &ses.r#gen } else { &ses.input };
     let v = ses.vault.as_mut().ok_or_else(no_vault)?;
-    v.model.set(
-        ses.pw1.expose(),
-        ses.pw2.expose(),
-        sensitive,
-        value.expose(),
-    )?;
+    v.model
+        .set(ses.pw1.expose(), ses.pw2.expose(), value.expose())?;
     ses.save()
 }
 
@@ -1805,8 +1757,6 @@ const SET_FLAGS: &[(&str, bool)] = &[
     ("--words", true),
     ("--sep", true),
     ("--gen", false),
-    ("--sensitive", false),
-    ("--plain", false),
 ];
 const GEN_FLAGS: &[(&str, bool)] = &[
     ("--len", true),
@@ -1853,11 +1803,11 @@ const fn row(
 pub const COMMANDS: &[CommandSpec] = &[
     row(&["init"], "init [--kdf-memory MiB] [--kdf-time t] [--accept-weak-password]", "create a vault", (0, 0), KEY_FLAGS, false, cmd_init),
     row(&["ls"], "ls [pattern]", "list entry names", (0, 1), &[], true, cmd_ls),
-    row(&["show"], "show <name>", "show an entry; sensitive values masked", (1, 1), &[], true, cmd_show),
+    row(&["show"], "show <name>", "list an entry's field keys; values are never shown", (1, 1), &[], true, cmd_show),
     row(&["reveal"], "reveal <name> <field>", "print one value, then clear the screen", (2, 2), &[], true, cmd_reveal),
-    row(&["copy"], "copy <name> [field]", "copy a value to the clipboard, with expiry", (1, 2), &[], true, cmd_copy),
-    row(&["add"], "add <name>", "create an entry, field by field", (1, 1), &[], true, cmd_add),
-    row(&["set"], "set <name> <field> [--gen [options]] [--sensitive|--plain]", "create or replace a field", (2, 2), SET_FLAGS, true, cmd_set),
+    row(&["copy"], "copy <name> <field>", "copy a value to the clipboard, with expiry", (2, 2), &[], true, cmd_copy),
+    row(&["add"], "add <name>", "create an entry, field by field; values hidden, twice", (1, 1), &[], true, cmd_add),
+    row(&["set"], "set <name> <field> [--gen [options]]", "create or replace a field; replacing asks first", (2, 2), SET_FLAGS, true, cmd_set),
     row(&["unset"], "unset <name> <field>", "remove a field", (2, 2), &[], true, cmd_unset),
     row(&["mv"], "mv <old> <new>", "rename an entry", (2, 2), &[], true, cmd_mv),
     row(&["mvfield"], "mvfield <name> <old> <new>", "rename a field", (3, 3), &[], true, cmd_mvfield),
