@@ -8,7 +8,8 @@
 //! `fs::{open, openat, fstat, statat, fstatfs, flock, fsync, renameat,
 //! linkat, unlinkat, Dir}`, `process::geteuid`; M7: `termios::{tcgetattr,
 //! tcsetattr, OptionalActions::Now, LocalModes::ECHO}`, `event::{poll,
-//! PollFd, PollFlags, Timespec}`. libc 0.2.191 (M7): `sigaction`,
+//! PollFd, PollFlags, Timespec}`; the pager: `termios::{tcgetwinsize,
+//! Winsize}` (`ws_row`, `ws_col`). libc 0.2.191 (M7): `sigaction`,
 //! `sigemptyset` (rustix has no `sigaction`).
 
 #![allow(unsafe_code)]
@@ -190,6 +191,15 @@ pub fn set_tty(fd: BorrowedFd<'_>, state: &TtyState, echo: bool) -> Result<(), E
         t.local_modes.remove(rustix::termios::LocalModes::ECHO);
     }
     rustix::termios::tcsetattr(fd, rustix::termios::OptionalActions::Now, &t)
+}
+
+/// The size of the terminal `fd` as (rows, columns), by `TIOCGWINSZ`;
+/// `None` if the query fails. Zeros are passed on: the caller decides.
+#[must_use]
+pub fn tty_size(fd: BorrowedFd<'_>) -> Option<(u16, u16)> {
+    rustix::termios::tcgetwinsize(fd)
+        .ok()
+        .map(|w| (w.ws_row, w.ws_col))
 }
 
 /// `poll(2)` for input on `fd`: `true` if it is readable (or hung up),

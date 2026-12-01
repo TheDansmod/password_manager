@@ -200,9 +200,10 @@ The data region is partitioned once into **fixed, named slots**. There is no gen
 | `Kek`, `Dek`, `NewDek` | 32 B each | Key material |
 | `Gen` | 1 KiB | Freshly generated password or passphrase |
 | `Clip` | 1 KiB | The value currently on the clipboard, for clear-if-unchanged comparison |
+| `Page` | 4 KiB | The answer at the pager's prompt (Section 9.3), so that it never overwrites `Input`, which holds the arguments of the command being paged. A whole canonical line, as `Input` |
 | `VaultA`, `VaultB` | (data − above) / 2 each | Live and scratch copies of the canonical plaintext body (double buffer). The scratch half also holds the first entry of a value entered twice, and the body read by `import` |
 
-Every command ends by wiping `Input`, `Pw1`, `Pw2`, `Gen`, `Kek`, `NewDek`, and the scratch half. A slot's bytes past its current length are always zero.
+Every command ends by wiping `Input`, `Pw1`, `Pw2`, `Gen`, `Kek`, `NewDek`, `Page`, and the scratch half; `Page` is also wiped after each read. The fixed slots take 12,384 bytes, so at the smallest arena (256 KiB) each vault half still has about 122 KiB. A slot's bytes past its current length are always zero.
 
 **Type contract** (Rust-level, enforced by the compiler):
 
@@ -255,7 +256,7 @@ Secrets pass transiently through registers and stack frames inside the cipher an
 
 ### 5.7 No child processes
 
-The program never `fork`s or `exec`s: no editor, no pager, no `xclip` or `wl-copy`. `MADV_WIPEONFORK` exists only as defence in depth against future regressions. T-ENG-4 enforces the absence of `std::process::Command` by lint.
+The program never `fork`s or `exec`s: no editor, no external pager (`less`, `$PAGER`; pwv pages its own output, Section 9.3), no `xclip` or `wl-copy`. `MADV_WIPEONFORK` exists only as defence in depth against future regressions. T-ENG-4 enforces the absence of `std::process::Command` by lint.
 
 ### 5.8 Test-only introspection (cargo feature `memtest`)
 
@@ -537,6 +538,11 @@ The `gen` options `--len`, `--classes`, `--symbols`, `--no-ambiguous`, `--words`
 - **Tokenizer:** arguments separated by spaces and tabs, double quotes for names containing spaces, and backslash escapes only for `\"` and `\\`, inside and outside quotes. Any other backslash sequence is an error, never silently accepted. A quote may start or end inside an argument (`a"b c"d` is `ab cd`), and `""` is an empty argument. At most 24 arguments. A bare `--` ends the options, so that a name starting with `--` (possible through `import`) can be addressed. A line is tokenized in place in the `Input` slot: quotes and escapes are removed by moving bytes towards the front, and arguments are byte ranges into the slot. The arguments of a one-shot command come from the shell and are used as given, not tokenized again. The tokenizer is fuzzed (T-FUZZ).
 - **Display sanitisation:** every name, key, and value printed is passed through `term::sanitize`. It renders C0 controls and DEL as `\xNN` (so LF in a value is shown as `\x0a`), C1 controls and the bidirectional overrides U+202A–U+202E and U+2066–U+2069 as `\u{NNNN}`, and a byte that is not UTF-8 as `\xNN`. This prevents terminal-escape injection and display spoofing from imported data. A backslash is not escaped, so that `reveal` shows a password exactly; a value containing the text `\x1b` looks like an escaped ESC, which allows no injection.
 - **Signals:** a minimal `sigaction` handler for SIGINT, SIGTERM, SIGHUP, and SIGQUIT only sets an atomic flag. It is installed without `SA_RESTART`, so a blocking read returns at once. SIGINT cancels the current command and returns to the prompt (a guided `add` is undone without a save). The others, and end of input (Ctrl-D), trigger an orderly exit with code 0: clear clipboard, restore `termios`, wipe, exit. `termios` is also restored by a `Drop` guard.
+- **Paging:** pwv pages the output of `help`, `ls`, `show`, and `doctor` itself; `reveal`, prompts, interactive commands, and error messages are not paged.
+  - **Size.** Each paged command reads the terminal size when it starts (`TIOCGWINSZ`, `sys::tty_size`), so a resize between commands applies. If the size is unknown, or has zero rows or columns, 24 rows × 80 columns are assumed.
+  - **Counting.** A page holds `rows − 1` display rows (at least one); the last row is for the prompt. A line takes `max(1, ⌈w / cols⌉)` rows, where `w` is the number of characters it emits after sanitisation: an escape counts by its length, and every other character as one column. Wide characters may make this undercount slightly; that is accepted. Lines are counted just before they are written; no output is buffered, and no line is stored.
+  - **Prompt.** When the next line does not fit, pwv writes `-- more (Enter: next page, q: stop) --` (dim, when styling is enabled) and reads one line into the `Page` slot, never into `Input`, which holds the running command's arguments. `q` or `Q` (surrounding whitespace ignored) stops the output, and the command succeeds: exit code 0 in one-shot mode, for `doctor` too, whatever it found. Any other answer shows the next page. An answer that is not UTF-8, or too long for the slot, is rejected with its message, and the prompt is shown again; a terminal in canonical mode passes at most 4,095 bytes and the newline, which fit. With styling, the answered prompt line is erased (`ESC[1A ESC[2K`). The prompt appears only before another line, so output that fits on one page never prompts.
+  - **Waiting.** The prompt waits in the `poll` loop of every prompt (Section 11.1): idle expiry exits as usual, clipboard expiry is handled and the wait goes on, SIGINT cancels the command and returns to the `pwv>` prompt, and SIGTERM, SIGHUP, and SIGQUIT exit as usual.
 - **Idle timeout:** enforced at every prompt, one-shot commands included. On expiry: clear clipboard, wipe, print "Locked after N s without input.", and exit with code 0.
 - **No clipboard:** `copy` and `gen` fail with exit code 4 and a fixed message when no clipboard is reachable, and with another fixed message in a build without the `clipboard` feature. `gen --show` prints the value before it tries the clipboard.
 - **Exit codes:** 0 success; 1 user error; 2 authentication failure; 3 vault integrity or rollback refusal; 4 environment refusal (permissions, `mlock`, filesystem); 5 internal error. In detail: a body too large for the arena is 1 (`--arena-size` fixes it); a missing vault at open, or an existing one at `init`, is 1; a damaged state file is 3; path, file type, owner, mode, foreign filesystem, lock, and I/O errors of `store` are 4; a panic is 5.
@@ -613,10 +619,10 @@ All interaction passes through two small modules. `term` owns `/dev/tty`, and `c
 ### 11.1 `term`: input
 
 - Open `/dev/tty` once with `O_RDWR | O_CLOEXEC`. If it cannot be opened, exit with code 4.
-- Lines are read in canonical mode by raw `read(2)` into the `Input` slot. The slot is 4 KiB, matching the kernel's canonical line limit of 4,095 bytes.
+- Lines are read in canonical mode by raw `read(2)` into the `Input` slot (the pager's answer into the `Page` slot). Both slots are 4 KiB, matching the kernel's canonical line limit of 4,095 bytes.
 - An over-long line is drained to the newline and rejected. It is never truncated silently.
 - **Hidden input** clears `ECHO` (keeping `ICANON` and `ISIG`) under a `TermiosGuard` whose `Drop` restores the saved settings. The signal path restores them as well. Echo is turned off before the prompt is written: the kernel echoes at typing time, so a password typed ahead of the prompt would otherwise be shown.
-- **Waiting** is `poll(tty, timeout)`, where timeout = min(idle deadline, clipboard deadline) − now.
+- **Waiting** is `poll(tty, timeout)`, where timeout = min(idle deadline, clipboard deadline) − now. Every prompt and the pager's prompt wait in this one loop.
   - Idle expiry: orderly exit (Section 9.3).
   - Clipboard expiry: the clip check in 11.3, then resume waiting.
 - Input bytes are validated as UTF-8 before use. Invalid input is rejected with a generic message that never echoes the bytes back.
@@ -627,7 +633,8 @@ All interaction passes through two small modules. `term` owns `/dev/tty`, and `c
 - A secret is written directly from its slot in at most three calls: prefix, value, suffix. It is never concatenated into a heap buffer.
 - `sanitize` (Section 9.3) is applied to everything derived from vault content. Sanitising a secret writes escape sequences chunk by chunk from the slot, again without an intermediate copy.
 - `clear_screen` writes `ESC[H ESC[2J ESC[3J`. `ESC[3J`, which clears scrollback, is honoured by most modern emulators. Section 18 notes the exceptions.
-- Styling uses bold for entry names. It is emitted only if the TTY is a real terminal, `TERM` ≠ `dumb`, and `NO_COLOR` is unset.
+- Styling uses bold for entry names, and dim for the pager's prompt, which is erased once answered. It is emitted only if the TTY is a real terminal, `TERM` ≠ `dumb`, and `NO_COLOR` is unset (and `--no-color` is not given).
+- Paged output (Section 9.3) is written line by line as before: names and keys straight from the model through `write_sanitized`. The pager only counts each line's width before it is written.
 
 ### 11.3 `clip`: copy with expiry
 
@@ -782,6 +789,7 @@ The test suite is the specification's enforcement mechanism. Fourteen families o
 | T-E2E-12 | stdin or stdout redirected and `/dev/tty` unavailable (`setsid` without a controlling TTY) | Exit code 4 |
 | T-E2E-13 | `add` and `set` of every kind of key; a mismatch of the two entries; replacing an existing field, with and without `--gen`; the `typed` answer, `--sensitive`, `--plain`; `copy <name>` without a field | Every value is read with echo off, twice; a mismatch is refused and asked again; replacing always asks first; the removed answer and options are refused; `copy` without a field gives the usage error |
 | T-E2E-14 | The aliases: the command table, and `cp` and `cat` against `copy` and `show` with the same arguments, in a session and one-shot. The copy message (X11), with a name and a key containing bidirectional controls (ESC cannot be stored, Section 7.2) | The only aliases are `cp`, `cat`, `exit`, and `lock`; `cp` and `cat` give exactly the output, errors, and exit codes of `copy` and `show`; `help` names them. The message names the stored key and the name, with the controls shown as escapes and never raw; one-shot, it ends with `(Enter to clear now).`; `gen` keeps `Copied.`; a failed copy prints no message |
+| T-E2E-15 | The pager, on a PTY of 10 rows × 40 columns: (a) `ls` of 30 entries; (b) a name wrapping over 3 rows; (c) output of exactly 9 rows; (d) the idle timeout during the pause (X11); (e) SIGINT during the pause; (f) a resize to 20 rows; (g) `help` and `doctor`, one-shot and in a session; (h) an over-long answer and one that is not UTF-8 at the pause, during `ls <pattern>`. Also the row accounting and width (pure), `show`, and the clipboard deadline passing during the pause (X11) | (a) pauses after 9 display rows, Enter shows the next page, `q` stops and the next `pwv>` prompt appears; (b) counts 3 rows; (c) never prompts; (d) exits with code 0 and a cleared clipboard; (e) returns to `pwv>`; (f) pages at 19; (g) paged, `q` exits 0; (h) nothing of the answer runs, a rejected answer is asked again, and the pattern in `Input` keeps filtering; the clipboard is cleared and the pause goes on |
 
 ### 14.8 Clipboard (X11 via Xvfb in CI)
 
@@ -799,7 +807,7 @@ The test suite is the specification's enforcement mechanism. Fourteen families o
 | T-MEM-1 | Parse `/proc/<pid>/smaps` for the arena | `Locked:` equals the data-region size; `VmFlags` contains `dd` and `wf`; both guard mappings are `---p` |
 | T-MEM-2 | A test-only command writes one byte past the last slot, in a child process | Child dies by SIGSEGV |
 | T-MEM-3 | Drop a slot, then the arena (via the `memtest` snapshot hook taken just before `munmap`) | All bytes zero |
-| T-MEM-4 | **Canary scan** (`memtest` build). The vault holds secret canary C₁; the master password is canary P; the user types C₂ in `set`, and C₃ is generated. Run `show`, `reveal`, `copy`, `set`, and `gen`, then pause; the harness reads every readable mapping via `/proc/<pid>/mem` and searches for each canary in UTF-8 and UTF-16LE. Then `lock`, which wipes, pauses before `exit`, and is scanned again. Also: an entry name and field key as canaries, also written in a `copy` message, `add` with a generated value, `passwd` to a chosen password and to a generated passphrase (scanned mid-session); `init` with the generated passphrase, `import` of a canary body from a pipe, a wrong password, and a refused rollback (each scanned after the wipe) | Mid-session: matches only inside the arena; no master password (old or new) found anywhere. After lock or any exit: zero matches anywhere |
+| T-MEM-4 | **Canary scan** (`memtest` build). The vault holds secret canary C₁; the master password is canary P; the user types C₂ in `set`, and C₃ is generated. Run `show`, `reveal`, `copy`, `set`, and `gen`, then pause; the harness reads every readable mapping via `/proc/<pid>/mem` and searches for each canary in UTF-8 and UTF-16LE. Then `lock`, which wipes, pauses before `exit`, and is scanned again. Also: an entry name and field key as canaries, also written in a `copy` message and scanned while paused in `ls` with the name on screen, `add` with a generated value, `passwd` to a chosen password and to a generated passphrase (scanned mid-session); `init` with the generated passphrase, `import` of a canary body from a pipe, a wrong password, and a refused rollback (each scanned after the wipe) | Mid-session: matches only inside the arena; no master password (old or new) found anywhere. After lock or any exit: zero matches anywhere |
 | T-MEM-5 | Release build. Read `/proc/<pid>/limits`; attempt `ptrace(PTRACE_ATTACH)` and a `/proc/<pid>/mem` read from a sibling (non-parent) process; send SIGSEGV | Core limit 0; attach and read refused; no core file and no `coredumpctl` entry |
 | T-MEM-6 | In tests, the global allocator wraps an asserting layer that checks every block is zero when it reaches `System::dealloc`, across the whole test suite | Never violated |
 | T-MEM-7 | After unlock, `/proc/<pid>/maps` | KDF region no longer mapped; in `memtest`, its bytes were zero before `munmap` |

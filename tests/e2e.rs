@@ -1145,9 +1145,245 @@ fn t_e2e_14_cp_and_cat_behave_like_copy_and_show() {
     assert_eq!(p.exit_code(), Some(1));
     assert!(!p.saw("Master password"));
     let mut p = home.spawn(&["help"]);
-    assert!(p.expect("copy (cp) <name> <field>"));
+    assert!(through_pages(&mut p, "copy (cp) <name> <field>"));
+    assert!(through_pages(&mut p, HELP_END));
     assert_eq!(p.exit_code(), Some(0));
     assert!(p.saw("show (cat) <name>"));
+}
+
+// ------------------------------------------------------------ T-E2E-15
+
+/// The pager's prompt (Section 9.3, "Paging").
+const MORE: &str = "-- more (Enter: next page, q: stop) --";
+/// The end of `help`'s text: its global options line.
+const HELP_END: &str = "--no-color";
+
+/// Waits for `end`, pressing Enter at every pager pause on the way.
+fn through_pages(p: &mut Pty, end: &str) -> bool {
+    loop {
+        match p.expect_any(&[MORE, end]) {
+            Some(0) => p.send("\n"),
+            found => return found.is_some(),
+        }
+    }
+}
+
+/// `<prefix>01` to `<prefix><n>`.
+fn numbered(prefix: &str, n: usize) -> Vec<String> {
+    (1..=n).map(|i| format!("{prefix}{i:02}")).collect()
+}
+
+/// Each of `names` on a line of its own, as the terminal shows it.
+fn lines(names: &[String]) -> String {
+    names.iter().map(|n| format!("{n}\r\n")).collect()
+}
+
+/// Display rows of `text` on a terminal `cols` wide.
+fn rows(text: &str, cols: usize) -> usize {
+    text.split_terminator("\r\n")
+        .map(|l| l.chars().count().div_ceil(cols).max(1))
+        .sum()
+}
+
+/// A home whose vault holds the entries of `m`, imported in one pipe.
+fn holding(mut m: Model) -> Home {
+    m.sort();
+    let home = Home::new();
+    init(&home);
+    let mut p = import(&home, &body_escapes(&m), &[]);
+    assert!(p.expect(&format!("Imported {} entries", m.len())));
+    assert_eq!(p.exit_code(), Some(0));
+    home
+}
+
+/// The REPL on a terminal of `rows` x `cols`, unlocked.
+fn open_sized(home: &Home, rows: u16, cols: u16) -> Pty {
+    let mut p = home.spawn_sized::<&str>(&[], rows, cols);
+    assert!(p.answer("Master password: ", PW), "no password prompt");
+    assert!(p.expect(PROMPT), "no REPL prompt");
+    p
+}
+
+/// T-E2E-15 (a), (b), (c), (f): on 10 rows of 40 columns, pages of nine
+/// display rows; Enter shows the next page, `q` stops; a long name counts
+/// its wrapped rows; output that fits never pauses; a resize applies to
+/// the next command. `show` pages as `ls` does.
+#[test]
+fn t_e2e_15_ls_and_show_page_by_display_rows() {
+    let e = numbered("e", 30);
+    let x = numbered("x", 9);
+    // 100 characters: three rows of 40. Sorts before `x01`.
+    let long = format!("x00{}", "a".repeat(97));
+    let keys = numbered("k", 12);
+    let mut m: Model = e.iter().chain(&x).map(|n| entry(n, "v")).collect();
+    m.push(entry(&long, "v"));
+    m.push((
+        "s".to_owned(),
+        keys.iter()
+            .map(|k| (k.clone(), true, "v".to_owned()))
+            .collect(),
+    ));
+    let home = holding(m);
+    let mut p = open_sized(&home, 10, 40);
+    // (a) 30 entries: 9 + 9 + 9, then the last 3 without a pause.
+    p.send("ls e\n");
+    assert_eq!(p.upto(MORE), Some(format!("ls e\r\n{}", lines(&e[..9]))));
+    p.send("\n");
+    assert_eq!(p.upto(MORE), Some(format!("\r\n{}", lines(&e[9..18]))));
+    p.send("\n");
+    assert_eq!(p.upto(MORE), Some(format!("\r\n{}", lines(&e[18..27]))));
+    p.send("\n");
+    assert_eq!(p.upto(PROMPT), Some(format!("\r\n{}", lines(&e[27..]))));
+    // `q` (also ` Q `) stops at once: the next thing written is the prompt.
+    for answer in ["q", " Q "] {
+        p.send("ls e\n");
+        assert_eq!(p.upto(MORE), Some(format!("ls e\r\n{}", lines(&e[..9]))));
+        p.send(&format!("{answer}\n"));
+        assert_eq!(p.upto(PROMPT), Some(format!("{answer}\r\n")));
+    }
+    // (b) The long name takes three rows: it and six more fill the page.
+    p.send("ls x\n");
+    assert_eq!(
+        p.upto(MORE),
+        Some(format!("ls x\r\n{long}\r\n{}", lines(&x[..6])))
+    );
+    p.send("\n");
+    assert_eq!(p.upto(PROMPT), Some(format!("\r\n{}", lines(&x[6..]))));
+    // (c) Exactly nine rows: no pause.
+    p.send("ls e0\n");
+    assert_eq!(p.upto(PROMPT), Some(format!("ls e0\r\n{}", lines(&e[..9]))));
+    // `show`: the name, then one row per key.
+    let indented: Vec<String> = keys.iter().map(|k| format!("  {k}")).collect();
+    p.send("show s\n");
+    assert_eq!(
+        p.upto(MORE),
+        Some(format!("show s\r\ns\r\n{}", lines(&indented[..8])))
+    );
+    p.send("\n");
+    assert_eq!(
+        p.upto(PROMPT),
+        Some(format!("\r\n{}", lines(&indented[8..])))
+    );
+    // (f) Resized to 20 rows: pages of 19.
+    p.resize(20, 40);
+    p.send("ls e\n");
+    assert_eq!(p.upto(MORE), Some(format!("ls e\r\n{}", lines(&e[..19]))));
+    p.send("\n");
+    assert_eq!(p.upto(PROMPT), Some(format!("\r\n{}", lines(&e[19..]))));
+    quit(p);
+}
+
+/// T-E2E-15 (e), (h): SIGINT at the pause cancels the command; the answer
+/// is read into the `Page` slot, so `Input` still holds the running
+/// command: its pattern keeps filtering after every answer. An answer
+/// that is not UTF-8 is rejected and asked again.
+#[test]
+fn t_e2e_15_sigint_and_rejected_answers_at_the_pause() {
+    let e = numbered("e", 30);
+    let x = numbered("x", 9);
+    let home = holding(e.iter().chain(&x).map(|n| entry(n, "v")).collect());
+    let mut p = open_sized(&home, 10, 40);
+    // (e) Back at the prompt, nothing more listed.
+    p.send("ls e\n");
+    assert!(p.expect(MORE));
+    p.signal(Signal::SIGINT);
+    let rest = p.upto(PROMPT).expect("a prompt after SIGINT");
+    assert!(rest.contains("pwv: cancelled"), "SIGINT at the pause");
+    assert!(!rest.contains("e10"), "listed after SIGINT");
+    // (h) A line of 5,000 characters. The kernel passes a canonical line
+    // of at most 4,095 bytes and the newline, which fill the 4 KiB slot;
+    // should a kernel pass more, the answer is drained and rejected, and
+    // asked again. Either way, none of it is run as a command.
+    p.send("ls e\n");
+    assert!(p.expect(MORE));
+    p.send(&"a".repeat(5000));
+    p.send("\n");
+    let mut page = p.upto(MORE).expect("the second page");
+    if page.contains("pwv: input too long; nothing was used") {
+        p.send("\n");
+        page = p.upto(MORE).expect("the second page");
+    }
+    assert!(page.ends_with(&lines(&e[9..18])), "the second page");
+    // Not UTF-8: the fixed message, and the same pause again.
+    p.send_bytes(b"\xff\n");
+    let again = p.upto(MORE).expect("asked again");
+    assert!(
+        again.ends_with("\r\npwv: input is not valid UTF-8; nothing was used\r\n"),
+        "rejected"
+    );
+    assert!(!again.contains("e19"), "the page moved on");
+    p.send("\n");
+    let page = p.upto(MORE).expect("the third page");
+    assert!(page.ends_with(&lines(&e[18..27])), "the third page");
+    p.send("\n");
+    assert_eq!(p.upto(PROMPT), Some(format!("\r\n{}", lines(&e[27..]))));
+    assert!(!p.saw("\r\nx0"), "the pattern was lost");
+    assert!(!p.saw("unknown command"), "an answer ran as a command");
+    quit(p);
+}
+
+/// T-E2E-15 (g): `help` and `doctor` are paged, one-shot and in a session;
+/// `q` ends a one-shot command with exit code 0, also `doctor` whatever
+/// its checks found. With styling, the prompt is dim and erased once
+/// answered.
+#[test]
+fn t_e2e_15_help_and_doctor_are_paged() {
+    let home = Home::new();
+    let mut p = home.spawn_sized(&["help"], 10, 40);
+    let first = p.upto(MORE).expect("help pauses");
+    assert!(first.starts_with("  init "), "help starts with init");
+    assert!(rows(&first, 40) <= 9, "more than a page before the pause");
+    p.send("q\n");
+    assert_eq!(p.exit_code(), Some(0));
+    assert!(!p.saw(HELP_END), "written after q");
+    // Enter through every page: the whole text, then exit 0.
+    let mut p = home.spawn_sized(&["help"], 10, 40);
+    for c in pwv::cli::COMMANDS.iter().filter(|c| !c.help.is_empty()) {
+        assert!(through_pages(&mut p, c.usage), "help lists every command");
+    }
+    assert!(through_pages(&mut p, HELP_END));
+    assert_eq!(p.exit_code(), Some(0));
+    // With styling: the prompt is dim, and erased once answered (the
+    // line above the cursor, after the echoed Enter). `NO_COLOR` turns
+    // both off.
+    let mut cmd = home.command(&["help"]);
+    cmd.env("TERM", "xterm");
+    let mut p = Pty::spawn_sized(cmd, 10, 40);
+    assert!(p.expect(&format!("\x1b[2m{MORE}\x1b[0m")), "dim prompt");
+    p.send("\n");
+    assert_eq!(
+        p.upto("  ").as_deref(),
+        Some("\r\n\x1b[1A\x1b[2K"),
+        "erased"
+    );
+    p.send("q\n");
+    assert_eq!(p.exit_code(), Some(0));
+    let mut cmd = home.command(&["help"]);
+    cmd.env("TERM", "xterm").env("NO_COLOR", "1");
+    let mut p = Pty::spawn_sized(cmd, 10, 40);
+    assert!(!p.upto(MORE).expect("help pauses").contains('\x1b'));
+    p.send("\n");
+    assert!(!p.upto(MORE).expect("help pauses").contains('\x1b'));
+    p.send("q\n");
+    assert_eq!(p.exit_code(), Some(0));
+    assert!(!p.saw("\x1b"), "styling despite NO_COLOR");
+    // Eight checks on pages of four rows.
+    let mut p = home.spawn_sized(&["doctor"], 5, 40);
+    let first = p.upto(MORE).expect("doctor pauses");
+    assert!(first.contains("Arena lockable"), "the first check");
+    p.send("q\n");
+    assert_eq!(p.exit_code(), Some(0), "q ends doctor successfully");
+    assert!(!p.saw("Clipboard history"), "written after q");
+    // In a session.
+    let home = seeded();
+    let mut p = open_sized(&home, 5, 40);
+    for line in ["help", "doctor"] {
+        p.send(&format!("{line}\n"));
+        assert!(p.expect(MORE), "{line} pauses");
+        p.send("q\n");
+        assert_eq!(p.upto(PROMPT).as_deref(), Some("q\r\n"), "{line}");
+    }
+    quit(p);
 }
 
 // ---------------------------------------- T-CRY-2, T-STORE-5, T-STORE-9
@@ -1269,7 +1505,9 @@ fn t_store_9_read_only_commands_never_write() {
         "doctor",
         "help",
     ] {
-        run(&mut p, line);
+        p.send(line);
+        p.send("\n");
+        assert!(through_pages(&mut p, PROMPT), "no prompt after {line}");
     }
     p.send("reveal site password\n");
     assert!(p.answer("Press Enter to clear the screen. ", ""));
@@ -1302,8 +1540,9 @@ fn one_shot_commands_and_help() {
     let home = seeded();
     let mut p = home.spawn(&["help"]);
     for c in pwv::cli::COMMANDS.iter().filter(|c| !c.help.is_empty()) {
-        assert!(p.expect(c.usage), "help lists every command");
+        assert!(through_pages(&mut p, c.usage), "help lists every command");
     }
+    assert!(through_pages(&mut p, HELP_END));
     assert_eq!(p.exit_code(), Some(0));
     assert!(!p.saw("Master password"), "help needs no vault");
     let mut p = home.spawn(&["show", "site"]);

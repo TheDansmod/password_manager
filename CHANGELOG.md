@@ -9,6 +9,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Aliases: `cp` for `copy` and `cat` for `show`.
+- Paging of long output: `help`, `ls`, `show`, and `doctor` pause after
+  each screenful (Enter: next page, `q`: stop).
 
 ### Changed
 

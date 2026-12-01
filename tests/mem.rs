@@ -36,6 +36,8 @@ mod scan {
     /// C5: typed (hidden, twice, like every value) in `set` of a `note`.
     const C5: &str = "CANARY-mem-C5-note-3Hd";
     const PROMPT: &str = "pwv> ";
+    /// The pager's prompt (Section 9.3, "Paging").
+    const MORE: &str = "-- more (Enter: next page, q: stop) --";
     const CLIP_TIMEOUT: u64 = 5;
 
     /// One mapping of the scanned process.
@@ -572,6 +574,26 @@ mod scan {
         } else {
             assert!(!p.saw("Copied"), "a copy without a clipboard");
         }
+        // T-E2E-15: paused in `ls`, with N on screen (pages of one row:
+        // N sorts before `site`). The pager stores no line: N and K are
+        // still only in the arena.
+        p.resize(2, 80);
+        p.send("ls\n");
+        assert!(p.expect(&format!("ls\r\n{N}\r\n{MORE}")), "paused after N");
+        let paged = canaries(&[("P", P), ("N", N), ("K", K), ("C1", C1), ("C6", &c6)]);
+        let s = scan(p.pid(), &paged);
+        s.assert_complete();
+        for (k, c) in paged.iter().enumerate() {
+            let (inside, outside) = (s.count(k, arena, true), s.count(k, arena, false));
+            let at = s.outside(k, arena);
+            assert_eq!(outside, 0, "paused: {} outside the arena: {at:?}", c.label);
+            // UTF-8 of N, K, C1, C6: stored, so in the arena. Nothing else.
+            let stored = k >= 2 && k % 2 == 0;
+            assert_eq!(inside >= 1, stored, "paused: {} in the arena", c.label);
+        }
+        p.send("q\n");
+        assert!(p.expect(PROMPT), "no prompt after q");
+        p.resize(24, 80);
         p.send("passwd\n");
         assert!(p.answer("Current master password: ", P));
         assert!(p.answer("[Y/n] ", "n"));

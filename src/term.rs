@@ -1,6 +1,6 @@
 //! Raw `read(2)`/`write(2)` on `/dev/tty`, echo control, `poll`-based
-//! waiting, control-character sanitisation, screen clearing (spec Section
-//! 11.1, 11.2). The only module permitted to name std stdio (it names none:
+//! waiting, control-character sanitisation, screen clearing, and the
+//! pager's row accounting (spec Sections 9.3, 11.1, 11.2). The only module permitted to name std stdio (it names none:
 //! all I/O is raw, through `sys`).
 //!
 //! Secret contract: input is read directly into an arena slot; a secret is
@@ -94,12 +94,26 @@ impl Term {
         sanitize(bytes, &mut |chunk| self.write(chunk));
     }
 
-    /// Writes an ANSI style sequence if styling is enabled: `1` bold, `0`
-    /// reset.
+    /// Writes an ANSI style sequence if styling is enabled: `1` bold, `2`
+    /// dim, `0` reset.
     pub fn style(&self, code: u8) {
         if self.color {
             self.write(&[0x1b, b'[', b'0' + code % 10, b'm']);
         }
+    }
+
+    /// Erases the line above the cursor, if styling is enabled: the
+    /// pager's prompt, once answered (`ESC[1A ESC[2K`).
+    pub fn erase_line_above(&self) {
+        if self.color {
+            self.write(b"\x1b[1A\x1b[2K");
+        }
+    }
+
+    /// The terminal size as (rows, columns), if the kernel reports it.
+    #[must_use]
+    pub fn size(&self) -> Option<(u16, u16)> {
+        sys::tty_size(self.fd.as_fd())
     }
 
     /// Clears the screen and the scrollback: `ESC[H ESC[2J ESC[3J`.
@@ -246,6 +260,63 @@ pub fn sanitize(input: &[u8], sink: &mut dyn FnMut(&[u8])) {
             escape(u32::from(bad), true, &mut emit);
         }
         rest = rest.get(valid.len() + 1..).unwrap_or_default();
+    }
+}
+
+/// The number of characters [`sanitize`] emits for `input`: the columns
+/// the pager counts for it (every escape by its length, every other
+/// character as one; wide characters may make this undercount).
+#[must_use]
+pub fn width(input: &[u8]) -> usize {
+    let mut n = 0usize;
+    // Every chunk is UTF-8: count the bytes that start a character.
+    sanitize(input, &mut |chunk| {
+        n += chunk.iter().filter(|&&b| b & 0xc0 != 0x80).count();
+    });
+    n
+}
+
+/// The terminal size assumed when the kernel reports none, or a zero.
+const FALLBACK_SIZE: (u16, u16) = (24, 80);
+
+/// Row accounting of paged output (Section 9.3, "Paging"). A page holds
+/// `rows - 1` display rows (at least one); the last row is for the pager's
+/// prompt. A line of `w` columns takes `max(1, ceil(w / cols))` rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pages {
+    page: usize,
+    cols: usize,
+    used: usize,
+}
+
+impl Pages {
+    /// For a terminal of `size` (rows, columns); `None`, zero rows, or
+    /// zero columns mean 24 x 80.
+    #[must_use]
+    pub fn new(size: Option<(u16, u16)>) -> Pages {
+        let (rows, cols) = size
+            .filter(|&(r, c)| r > 0 && c > 0)
+            .unwrap_or(FALLBACK_SIZE);
+        Pages {
+            page: usize::from(rows).saturating_sub(1).max(1),
+            cols: usize::from(cols),
+            used: 0,
+        }
+    }
+
+    /// Counts a line of `width` columns, about to be written. `true` if
+    /// the current page has no room for it, so the pager must pause first;
+    /// the line then starts the next page. A line taller than a page is
+    /// written whole at the top of one.
+    pub fn add(&mut self, width: usize) -> bool {
+        let rows = width.div_ceil(self.cols).max(1);
+        let pause = self.used > 0 && self.used.saturating_add(rows) > self.page;
+        self.used = if pause {
+            rows
+        } else {
+            self.used.saturating_add(rows)
+        };
+        pause
     }
 }
 

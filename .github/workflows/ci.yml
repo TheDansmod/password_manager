@@ -260,7 +260,7 @@ jobs:
         run: sh scripts/release_build.sh "$RUNNER_TEMP/dist"
 
   e2e:
-    # M7 gate (spec 15.3): T-E2E-1 .. T-E2E-14 through a PTY (tests/e2e.rs),
+    # M7 gate (spec 15.3): T-E2E-1 .. T-E2E-15 through a PTY (tests/e2e.rs),
     # T-CLIP-1 .. T-CLIP-4 and the clipboard half of T-E2E-6 on X11
     # (tests/clip.rs, under xvfb-run, with xclip and a mock clipboard
     # manager built on x11rb), and the pure cli/term tests (tests/cli.rs).
@@ -345,6 +345,11 @@ jobs:
               t_e2e_13_removed_options_and_copy_without_a_field_are_refused \
               t_e2e_14_cp_and_cat_behave_like_copy_and_show \
               t_e2e_14_aliases_are_exactly_cp_cat_exit_and_lock \
+              t_e2e_15_ls_and_show_page_by_display_rows \
+              t_e2e_15_sigint_and_rejected_answers_at_the_pause \
+              t_e2e_15_help_and_doctor_are_paged \
+              t_e2e_15_page_accounting \
+              t_e2e_15_width_is_the_sanitized_character_count \
               t_cry_2_wrong_password_and_damage_look_the_same \
               t_store_5_rollback_warning_no_exits_3_yes_continues \
               t_store_9_read_only_commands_never_write \
@@ -354,6 +359,8 @@ jobs:
               x11::t_clip_4_the_clipboard_manager_receives_nothing_sensitive_at_exit \
               x11::t_e2e_6_idle_exit_clears_the_clipboard \
               x11::t_e2e_14_the_copy_message_names_the_key_and_the_entry \
+              x11::t_e2e_15_idle_exit_at_the_pause_clears_the_clipboard \
+              x11::t_e2e_15_the_clipboard_expires_during_the_pause \
               tokenizer_and_parser_on_every_truncation tokenizer_properties \
               sanitize_every_unsafe_character sanitize_properties_and_truncation \
               fuzz_corpus_seeds_are_committed; do

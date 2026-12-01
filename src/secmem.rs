@@ -19,6 +19,9 @@ pub const DEFAULT_ARENA: usize = 1024 * 1024;
 
 /// Size of the `Input` slot (the kernel's canonical line limit).
 pub const INPUT_LEN: usize = 4096;
+/// Size of the `Page` slot, the pager's answer (a whole canonical line, as
+/// `Input`).
+pub const PAGE_LEN: usize = 4096;
 /// Size of each of the `Pw1`, `Pw2`, `Gen`, `Clip` slots.
 pub const SMALL_LEN: usize = 1024;
 /// Size of each of the `Kek`, `Dek`, `NewDek` slots.
@@ -121,7 +124,7 @@ impl SecureArena {
         let mut r = self.region.data_mut();
         let vault_len = r
             .len()
-            .saturating_sub(4 * SMALL_LEN + 3 * KEY_LEN + INPUT_LEN)
+            .saturating_sub(4 * SMALL_LEN + 3 * KEY_LEN + INPUT_LEN + PAGE_LEN)
             / 2;
         Ok(Slots {
             input: take(&mut r, INPUT_LEN)?,
@@ -132,6 +135,7 @@ impl SecureArena {
             new_dek: take(&mut r, KEY_LEN)?,
             r#gen: take(&mut r, SMALL_LEN)?,
             clip: take(&mut r, SMALL_LEN)?,
+            page: take(&mut r, PAGE_LEN)?,
             vault_a: take(&mut r, vault_len)?,
             vault_b: SecretSlot::new(r),
         })
@@ -255,6 +259,9 @@ pub struct Slots<'a> {
     pub r#gen: SecretSlot<'a>,
     /// The value currently on the clipboard (1 KiB).
     pub clip: SecretSlot<'a>,
+    /// The answer at the pager's prompt (4 KiB), never `Input`, which
+    /// holds the arguments of the running command.
+    pub page: SecretSlot<'a>,
     /// Vault body, first half of the double buffer.
     pub vault_a: SecretSlot<'a>,
     /// Vault body, second half of the double buffer; ends at the guard page.

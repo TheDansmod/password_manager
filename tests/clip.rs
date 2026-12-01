@@ -697,6 +697,66 @@ mod x11 {
         );
     }
 
+    /// The pager's prompt (Section 9.3, "Paging").
+    const MORE: &str = "-- more (Enter: next page, q: stop) --";
+
+    /// T-E2E-15 (d): the pause waits in the same loop as every prompt, so
+    /// the idle timeout ends the session there with code 0 and a cleared
+    /// clipboard.
+    #[test]
+    fn t_e2e_15_idle_exit_at_the_pause_clears_the_clipboard() {
+        if !display() {
+            return;
+        }
+        let _x = turn();
+        let home = seeded();
+        let mut p = open(&home, &["--idle-timeout", "30", "--clip-timeout", "300"]);
+        p.send("copy site password\n");
+        assert!(p.expect("Copied \"password\" of \"site\". Clearing in 300 s."));
+        assert!(p.expect(PROMPT));
+        assert!(clipboard_is(SECRET));
+        p.resize(5, 40);
+        p.send("help\n");
+        assert!(p.expect(MORE), "help pauses on five rows");
+        assert!(p.alive_after(Duration::from_secs(25)), "exited early");
+        assert!(clipboard_is(SECRET), "cleared before the idle timeout");
+        assert!(p.expect("Locked after 30 s without input."));
+        assert_eq!(p.exit_code(), Some(0));
+        assert!(
+            clipboard_empty(),
+            "idle exit at the pause left the value on the clipboard"
+        );
+    }
+
+    /// T-E2E-15: the clipboard deadline passes during the pause: the value
+    /// is cleared and the pause goes on.
+    #[test]
+    fn t_e2e_15_the_clipboard_expires_during_the_pause() {
+        if !display() {
+            return;
+        }
+        let _x = turn();
+        let home = seeded();
+        let mut p = open(&home, &["--clip-timeout", "5"]);
+        p.send("copy site password\n");
+        assert!(p.expect("Copied \"password\" of \"site\". Clearing in 5 s."));
+        assert!(p.expect(PROMPT));
+        assert!(clipboard_is(SECRET));
+        p.resize(5, 40);
+        p.send("help\n");
+        assert!(p.expect(MORE), "help pauses on five rows");
+        assert!(
+            eventually(Duration::from_secs(10), &clipboard_empty),
+            "not cleared during the pause"
+        );
+        assert!(p.alive_after(Duration::from_millis(200)), "the pause ended");
+        assert_eq!(p.count(MORE), 1, "the pause ended or moved on");
+        p.send("q\n");
+        assert!(p.expect(PROMPT), "no prompt after q");
+        p.send("quit\n");
+        assert_eq!(p.exit_code(), Some(0));
+    }
+
     #[test]
     fn signal_exit_clears_the_clipboard() {
         if !display() {

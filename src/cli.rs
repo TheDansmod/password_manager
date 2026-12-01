@@ -1,5 +1,6 @@
 //! Command grammar, REPL loop, idle timeout, confirmation prompts, rendering
-//! of entries, `doctor` (spec Sections 6.5, 8.4, 8.5, 9, 11, 12.2).
+//! of entries, the pager, `doctor` (spec Sections 6.5, 8.4, 8.5, 9, 11,
+//! 12.2).
 //!
 //! Secret contract: every typed line is read into an arena slot and
 //! tokenized there in place; command arguments are byte ranges into that
@@ -877,6 +878,7 @@ struct Session<'a> {
     new_dek: SecretSlot<'a>,
     r#gen: SecretSlot<'a>,
     clip_slot: SecretSlot<'a>,
+    page: SecretSlot<'a>,
     /// The two vault halves until a vault is opened or created.
     halves: Option<(SecretSlot<'a>, SecretSlot<'a>)>,
     vault: Option<Vault<'a>>,
@@ -908,6 +910,120 @@ fn field<'e>(e: &EntryRef<'e>, key: &[u8]) -> Option<FieldRef<'e>> {
     e.fields.clone().find(|f| f.key.eq_ignore_ascii_case(key))
 }
 
+/// Waits until a line can be read from the terminal: the single `poll`
+/// loop of every prompt and of the pager (Section 11.1). It clears the
+/// clipboard at its deadline and goes on waiting, and ends the session
+/// `idle` seconds after the call.
+fn await_line(
+    term: &term::Term,
+    clip: &mut clip::Clip,
+    clip_slot: &mut SecretSlot<'_>,
+    clip_deadline: &mut Option<Instant>,
+    idle: u64,
+) -> Result<(), Fail> {
+    let end = Instant::now() + Duration::from_secs(idle);
+    loop {
+        let now = Instant::now();
+        if clip_deadline.is_some_and(|d| d <= now) {
+            clip.clear_if_unchanged(clip_slot);
+            *clip_deadline = None;
+        }
+        if end <= now {
+            return Err(leave(0, &format!("\nLocked after {idle} s without input.")));
+        }
+        let next = clip_deadline.map_or(end, |d| d.min(end));
+        if term.wait(Some(next.saturating_duration_since(now)))? {
+            return Ok(());
+        }
+    }
+}
+
+/// The pager's prompt (Section 9.3, "Paging").
+const MORE: &[u8] = b"-- more (Enter: next page, q: stop) --";
+
+/// Paged output of one command (Section 9.3, "Paging"). Each line is
+/// counted just before it is written; no line is stored. On a full page it
+/// asks, through [`await_line`], and reads the answer into the `Page`
+/// slot, never `Input`, which holds the running command's arguments.
+struct Pager<'s, 'a> {
+    term: &'s term::Term,
+    clip: &'s mut clip::Clip,
+    clip_slot: &'s mut SecretSlot<'a>,
+    clip_deadline: &'s mut Option<Instant>,
+    page: &'s mut SecretSlot<'a>,
+    idle: u64,
+    rows: term::Pages,
+}
+
+impl Pager<'_, '_> {
+    /// Called before a line of `width` columns: `Ok(true)` to write it;
+    /// `Ok(false)` if the user stopped the output (`q`), after which the
+    /// command writes nothing more and succeeds.
+    fn line(&mut self, width: usize) -> Result<bool, Fail> {
+        if !self.rows.add(width) {
+            return Ok(true);
+        }
+        loop {
+            self.term.style(2);
+            self.term.write(MORE);
+            self.term.style(0);
+            await_line(
+                self.term,
+                self.clip,
+                self.clip_slot,
+                self.clip_deadline,
+                self.idle,
+            )?;
+            let read = self.term.read_line(self.page);
+            let stop = matches!(self.page.expose().trim_ascii(), b"q" | b"Q");
+            self.page.clear();
+            match read {
+                Ok(()) => {
+                    self.term.erase_line_above();
+                    return Ok(!stop);
+                }
+                // Drained, or not UTF-8: nothing was used. Ask again.
+                Err(e @ (term::Error::TooLong | term::Error::Utf8)) => {
+                    self.term.write(b"pwv: ");
+                    self.term.write(e.message().as_bytes());
+                    self.term.write(b"\n");
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Writes the line `text` (fixed program text) unless the user stopped
+    /// the output; `Ok(false)` if they did.
+    fn text(&mut self, text: &str) -> Result<bool, Fail> {
+        let go = self.line(term::width(text.as_bytes()))?;
+        if go {
+            self.term.write(text.as_bytes());
+            self.term.write(b"\n");
+        }
+        Ok(go)
+    }
+}
+
+impl<'a> Session<'a> {
+    /// A pager at the terminal's current size (queried per command, so a
+    /// resize between commands applies), with the open vault, if any, and
+    /// the command line (`Input`) borrowed alongside.
+    fn pager(&mut self) -> (Pager<'_, 'a>, Option<&Vault<'a>>, &[u8]) {
+        let rows = term::Pages::new(self.term.size());
+        let pager = Pager {
+            term: &self.term,
+            clip: &mut self.clip,
+            clip_slot: &mut self.clip_slot,
+            clip_deadline: &mut self.clip_deadline,
+            page: &mut self.page,
+            idle: self.opts.idle,
+            rows,
+        };
+        (pager, self.vault.as_ref(), self.input.expose())
+    }
+}
+
 impl Session<'_> {
     fn say(&self, text: &str) {
         self.term.write(text.as_bytes());
@@ -925,9 +1041,8 @@ impl Session<'_> {
         self.clip_deadline = None;
     }
 
-    /// Writes `text`, then reads one line into slot `to`. The single
-    /// `poll` loop: it enforces the idle and clipboard deadlines while
-    /// waiting (Section 11.1).
+    /// Writes `text`, then waits for a line ([`await_line`]) and reads it
+    /// into slot `to`.
     fn prompt(&mut self, text: &str, to: To, hidden: bool) -> Result<(), Fail> {
         // Echo goes off before the prompt appears, so nothing typed in
         // answer to it is ever echoed.
@@ -937,22 +1052,13 @@ impl Session<'_> {
             None
         };
         self.say(text);
-        let idle = Instant::now() + Duration::from_secs(self.opts.idle);
-        loop {
-            let now = Instant::now();
-            if self.clip_deadline.is_some_and(|d| d <= now) {
-                self.clip.clear_if_unchanged(&mut self.clip_slot);
-                self.clip_deadline = None;
-            }
-            if idle <= now {
-                let secs = self.opts.idle;
-                return Err(leave(0, &format!("\nLocked after {secs} s without input.")));
-            }
-            let next = self.clip_deadline.map_or(idle, |d| d.min(idle));
-            if self.term.wait(Some(next.saturating_duration_since(now)))? {
-                break;
-            }
-        }
+        await_line(
+            &self.term,
+            &mut self.clip,
+            &mut self.clip_slot,
+            &mut self.clip_deadline,
+            self.opts.idle,
+        )?;
         let out = match to {
             To::Input => &mut self.input,
             To::Pw1 => &mut self.pw1,
@@ -1178,6 +1284,7 @@ impl Session<'_> {
             &mut self.r#gen,
             &mut self.kek,
             &mut self.new_dek,
+            &mut self.page,
         ] {
             slot.clear();
         }
@@ -1245,32 +1352,46 @@ impl Session<'_> {
 
 // ---- Commands (Section 9.2). Each handler is one row of `COMMANDS`.
 
+// Paged commands write names and keys straight from the model, line by
+// line; the pager only counts their width (Invariant M).
+
 fn cmd_ls(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
-    let pattern = cmd.arg(ses.input.expose(), 0).unwrap_or_default();
-    let v = ses.vault.as_ref().ok_or_else(no_vault)?;
+    let (mut out, v, buf) = ses.pager();
+    let pattern = cmd.arg(buf, 0).unwrap_or_default();
+    let v = v.ok_or_else(no_vault)?;
     for e in v.model.entries().filter(|e| contains_ci(e.name, pattern)) {
-        ses.term.style(1);
-        ses.term.write_sanitized(e.name);
-        ses.term.style(0);
-        ses.term.write(b"\n");
+        if !out.line(term::width(e.name))? {
+            break;
+        }
+        out.term.style(1);
+        out.term.write_sanitized(e.name);
+        out.term.style(0);
+        out.term.write(b"\n");
     }
     Ok(())
 }
 
 fn cmd_show(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
-    let name = cmd.arg(ses.input.expose(), 0).unwrap_or_default();
-    let v = ses.vault.as_ref().ok_or_else(no_vault)?;
+    let (mut out, v, buf) = ses.pager();
+    let name = cmd.arg(buf, 0).unwrap_or_default();
+    let v = v.ok_or_else(no_vault)?;
     let e = v.model.get(name).ok_or(vault::Error::NoEntry)?;
-    ses.term.style(1);
-    ses.term.write_sanitized(e.name);
-    ses.term.style(0);
-    ses.term.write(b"\n");
+    if !out.line(term::width(e.name))? {
+        return Ok(());
+    }
+    out.term.style(1);
+    out.term.write_sanitized(e.name);
+    out.term.style(0);
+    out.term.write(b"\n");
     // Keys only: no part of any value is ever shown here (G7); `reveal`
     // is the only command that prints a stored value.
     for f in e.fields {
-        ses.term.write(b"  ");
-        ses.term.write_sanitized(f.key);
-        ses.term.write(b"\n");
+        if !out.line(2 + term::width(f.key))? {
+            break;
+        }
+        out.term.write(b"  ");
+        out.term.write_sanitized(f.key);
+        out.term.write(b"\n");
     }
     Ok(())
 }
@@ -1700,15 +1821,18 @@ fn cmd_doctor(ses: &mut Session<'_>, _: &Cmd) -> Result<(), Fail> {
         vault,
         desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
     };
-    let mut failed = 0;
-    for (status, name, remedy) in doctor_report(&facts) {
+    let report = doctor_report(&facts);
+    let failed = report.iter().filter(|r| r.0 == Status::Fail).count();
+    let (mut out, ..) = ses.pager();
+    for (status, name, remedy) in report {
         let line = match status {
-            Status::Pass => format!("[pass] {name}\n"),
-            Status::Warn => format!("[warn] {name}: {remedy}\n"),
-            Status::Fail => format!("[FAIL] {name}: {remedy}\n"),
+            Status::Pass => format!("[pass] {name}"),
+            Status::Warn => format!("[warn] {name}: {remedy}"),
+            Status::Fail => format!("[FAIL] {name}: {remedy}"),
         };
-        failed += usize::from(status == Status::Fail);
-        ses.say(&line);
+        if !out.text(&line)? {
+            return Ok(()); // stopped by the user: success (Section 9.3)
+        }
     }
     if failed == 0 {
         Ok(())
@@ -1720,16 +1844,20 @@ fn cmd_doctor(ses: &mut Session<'_>, _: &Cmd) -> Result<(), Fail> {
     }
 }
 
-#[allow(clippy::unnecessary_wraps, reason = "the handler signature")]
 fn cmd_help(ses: &mut Session<'_>, _: &Cmd) -> Result<(), Fail> {
+    let (mut out, ..) = ses.pager();
     for cmd in COMMANDS.iter().filter(|cmd| !cmd.help.is_empty()) {
-        ses.say(&format!("  {}\n      {}\n", cmd.usage, cmd.help));
+        for line in [format!("  {}", cmd.usage), format!("      {}", cmd.help)] {
+            if !out.text(&line)? {
+                return Ok(());
+            }
+        }
     }
-    ses.say(
+    out.text(
         "Global options: --vault <path>, --idle-timeout <s>, --clip-timeout <s>, \
          --arena-size <KiB>, --allow-unlocked-memory, --require-locked-kdf, \
-         --allow-foreign-fs, --no-color\n",
-    );
+         --allow-foreign-fs, --no-color",
+    )?;
     Ok(())
 }
 
@@ -1938,6 +2066,7 @@ fn session(
         new_dek: slots.new_dek,
         r#gen: slots.r#gen,
         clip_slot: slots.clip,
+        page: slots.page,
         halves: Some((slots.vault_a, slots.vault_b)),
         vault: None,
         clip_deadline: None,

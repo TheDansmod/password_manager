@@ -91,11 +91,23 @@ fn slot_layout_partitions_region_and_last_slot_meets_guard() {
         s.new_dek.capacity(),
         s.r#gen.capacity(),
         s.clip.capacity(),
+        s.page.capacity(),
     ];
-    assert_eq!(caps, [4096, 1024, 1024, 32, 32, 32, 1024, 1024]);
+    assert_eq!(caps, [4096, 1024, 1024, 32, 32, 32, 1024, 1024, 4096]);
     let fixed: usize = caps.iter().sum();
     assert_eq!(s.vault_a.capacity() + s.vault_b.capacity() + fixed, len);
     assert!(s.vault_b.capacity() - s.vault_a.capacity() <= 1);
+    // The smallest arena still holds every slot, with vault halves of
+    // over 120 KiB each.
+    let mut small = SecureArena::new(MIN_ARENA, false).expect("arena");
+    let small_len = small.size();
+    let s = small.slots().expect("slots at the minimum arena size");
+    assert_eq!(s.page.capacity(), 4096);
+    assert_eq!(
+        s.vault_a.capacity() + s.vault_b.capacity() + fixed,
+        small_len
+    );
+    assert!(s.vault_a.capacity() > 120 * 1024);
 }
 
 #[test]

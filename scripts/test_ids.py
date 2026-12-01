@@ -160,6 +160,13 @@ IDS = [
     ("T-E2E-14", "0.1.0", t("tests/e2e.rs", "t_e2e_14_cp_and_cat_behave_like_copy_and_show")
      + t("tests/cli.rs", "t_e2e_14_aliases_are_exactly_cp_cat_exit_and_lock")
      + t("tests/clip.rs", "t_e2e_14_the_copy_message_names_the_key_and_the_entry")),
+    ("T-E2E-15", "0.1.0", t("tests/e2e.rs", "t_e2e_15_ls_and_show_page_by_display_rows",
+                            "t_e2e_15_sigint_and_rejected_answers_at_the_pause",
+                            "t_e2e_15_help_and_doctor_are_paged")
+     + t("tests/cli.rs", "t_e2e_15_page_accounting",
+         "t_e2e_15_width_is_the_sanitized_character_count")
+     + t("tests/clip.rs", "t_e2e_15_idle_exit_at_the_pause_clears_the_clipboard",
+         "t_e2e_15_the_clipboard_expires_during_the_pause")),
     # 14.8
     ("T-CLIP-1", "M7", t("tests/clip.rs", "t_clip_1_copy_sets_the_history_exclusion_hint")),
     ("T-CLIP-2", "M7", t("tests/clip.rs", "t_clip_2_clipboard_is_cleared_after_the_timeout")),
