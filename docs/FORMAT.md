@@ -111,9 +111,15 @@ password and contents are in `tests/vectors/MANIFEST`.
 | --- | --- | --- |
 | `key_len` | u8 | 1 – 64 |
 | `key` | `key_len` | UTF-8; no controls; unique within its entry under ASCII case-folding |
-| `flags` | u8 | bit 0 = sensitive; bits 1–7 = 0 |
+| `flags` | u8 | bit 0 = legacy marker (0 or 1); bits 1–7 = 0 |
 | `value_len` | u16 | 0 – 4,096 |
 | `value` | `value_len` | UTF-8; no controls except LF (0x0A) |
+
+Bit 0 of `flags`, the legacy marker, once marked a field as sensitive and
+has no meaning now; both values stay valid, so the set of valid files is
+unchanged. Writers set it to 1, nothing above `format` reads it, and
+`format` keeps the parsed bit only so that a parsed body is written back
+byte-identically.
 
 Definitions used by the implementation:
 
@@ -142,8 +148,9 @@ the number of entries to within about 30–60.
 
 ### Annotated body (`seed-sample`)
 
-Three entries: `bank` (user, password [sensitive], notes with LF), `empty`
-(no fields), and `mail été` (pin [sensitive], empty value).
+Three entries: `bank` (user, password, notes with LF), `empty` (no fields),
+and `mail été` (pin, empty value). The seed predates the legacy marker's
+retirement and mixes both values; `pwv` would write 1 on every field.
 
 ```
 0000  50 57 56 42              body_magic "PWVB"
@@ -152,11 +159,11 @@ Three entries: `bank` (user, password [sensitive], notes with LF), `empty`
 000c  04 00 "bank"             name_len 4, name                  entry 0
 0012  03 00                    field_count 3
 0014  04 "user" 00 05 00 "alice"          key_len, key, flags=0, value_len, value
-0021  08 "password" 01 07 00 "hunter2"    flags = 1 (sensitive)
+0021  08 "password" 01 07 00 "hunter2"    flags = 1 (legacy marker)
 0034  05 "notes" 00 0d 00 "line 1\nline 2"
 004a  05 00 "empty" 00 00      name_len 5, name, field_count 0   entry 1
 0053  0a 00 "mail été" 01 00   name (10 UTF-8 bytes), field_count 1   entry 2
-0061  03 "pin" 01 00 00        key "pin", sensitive, value_len 0
+0061  03 "pin" 01 00 00        key "pin", flags = 1, value_len 0
 0068  00 × 3992                padding to L = 4096
 ```
 

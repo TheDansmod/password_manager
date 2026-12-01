@@ -164,12 +164,12 @@ jobs:
         run: sh scripts/ci_guard.sh cargo test --locked --features testkdf 2>&1 | tee logs/testkdf.txt
       - name: Debug, memtest + testkdf (T-MEM-7 zero-before-munmap on a locked region)
         run: sh scripts/ci_guard.sh cargo test --locked --features memtest,testkdf 2>&1 | tee logs/memtest-testkdf.txt
-      - name: M1-M3, T-COV-3 and T-DOC-1 gate by name, from the logs above (scripts/test_ids.py)
+      - name: M1-M3, T-COV-3, T-FMT-5 and T-DOC-1 gate by name, from the logs above (scripts/test_ids.py)
         # Every named test of these IDs must have an `ok` line in the five
         # configurations' logs and no `FAILED` line.
         run: >-
           python3 -I scripts/test_ids.py --require
-          T-KAT-1,T-KAT-2,T-COMPAT-1,T-FMT-1,T-FMT-2,T-FMT-3,T-FMT-4,T-CRY-1,T-CRY-2,T-CRY-3,T-CRY-4,T-CRY-5,T-CRY-6,T-MEM-1,T-MEM-2,T-MEM-3,T-MEM-5,T-MEM-6,T-MEM-7,T-FUZZ-3,T-ENG-2,T-ENG-3,T-ENG-4,T-COV-3,T-DOC-1
+          T-KAT-1,T-KAT-2,T-COMPAT-1,T-FMT-1,T-FMT-2,T-FMT-3,T-FMT-4,T-FMT-5,T-CRY-1,T-CRY-2,T-CRY-3,T-CRY-4,T-CRY-5,T-CRY-6,T-MEM-1,T-MEM-2,T-MEM-3,T-MEM-5,T-MEM-6,T-MEM-7,T-FUZZ-3,T-ENG-2,T-ENG-3,T-ENG-4,T-COV-3,T-DOC-1
           --logs logs/*.txt
       - name: M4 gate by name (T-STORE-1 .. T-STORE-7, T-STORE-9; one line each in the log)
         # The steps above already run these in every configuration; this
@@ -260,7 +260,7 @@ jobs:
         run: sh scripts/release_build.sh "$RUNNER_TEMP/dist"
 
   e2e:
-    # M7 gate (spec 15.3): T-E2E-1 .. T-E2E-12 through a PTY (tests/e2e.rs),
+    # M7 gate (spec 15.3): T-E2E-1 .. T-E2E-13 through a PTY (tests/e2e.rs),
     # T-CLIP-1 .. T-CLIP-4 and the clipboard half of T-E2E-6 on X11
     # (tests/clip.rs, under xvfb-run, with xclip and a mock clipboard
     # manager built on x11rb), and the pure cli/term tests (tests/cli.rs).
@@ -307,6 +307,7 @@ jobs:
               t_mig_1_key_case_collision_and_invalid_entries_are_refused \
               t_mig_1_wrong_legacy_passphrase_imports_nothing \
               t_mig_1_a_vault_larger_than_the_pipe_buffer_arrives_whole \
+              t_mig_1_script_writes_the_legacy_marker_1_on_every_field \
               t_mig_2_malicious_pickle_aborts_and_creates_no_marker \
               t_mig_2_script_has_no_code_executing_parser \
               t_mig_3_stdout_must_be_a_pipe \
@@ -326,10 +327,9 @@ jobs:
               t_e2e_1_init_generated_passphrase_accepted \
               t_e2e_1_init_refuses_existing_vault \
               t_e2e_2_missing_vault_names_init_and_creates_nothing \
-              t_e2e_3_ls_names_only_and_show_masks \
+              t_e2e_3_ls_and_show_print_no_values \
               t_e2e_4_reveal_once_then_clears_screen_and_scrollback \
               t_e2e_5_add_and_set_errors_keep_the_session \
-              t_e2e_5_set_replacing_a_sensitive_value_needs_confirmation \
               t_e2e_5_overlong_password_line_is_rejected_not_truncated \
               t_e2e_6_idle_timeout_locks_and_exits_0 \
               t_e2e_7_sigint_cancels_the_command \
@@ -340,6 +340,9 @@ jobs:
               t_e2e_10_import_reads_the_pipe_before_asking_for_the_master_password \
               t_e2e_11_passwd_then_only_the_new_password_opens \
               t_e2e_12_no_terminal_is_exit_4 \
+              t_e2e_13_every_value_is_read_hidden_twice \
+              t_e2e_13_replacing_any_value_always_asks_first \
+              t_e2e_13_removed_options_and_copy_without_a_field_are_refused \
               t_cry_2_wrong_password_and_damage_look_the_same \
               t_store_5_rollback_warning_no_exits_3_yes_continues \
               t_store_9_read_only_commands_never_write \
@@ -734,7 +737,7 @@ jobs:
       - name: Gate by name on arm64 (every ID whose tests run in `test`)
         run: >-
           python3 -I scripts/test_ids.py --require
-          T-KAT-1,T-KAT-2,T-COMPAT-1,T-FMT-1,T-FMT-2,T-FMT-3,T-FMT-4,T-CRY-1,T-CRY-2,T-CRY-3,T-CRY-4,T-CRY-5,T-CRY-6,T-GEN-1,T-GEN-2,T-GEN-3,T-GEN-4,T-GEN-5,T-GEN-6,T-STORE-2,T-STORE-3,T-STORE-4,T-STORE-5,T-STORE-6,T-STORE-7,T-STORE-9,T-VAULT-1,T-VAULT-2,T-MEM-1,T-MEM-2,T-MEM-3,T-MEM-4,T-MEM-5,T-MEM-6,T-MEM-7,T-ENG-2,T-ENG-3,T-ENG-4
+          T-KAT-1,T-KAT-2,T-COMPAT-1,T-FMT-1,T-FMT-2,T-FMT-3,T-FMT-4,T-FMT-5,T-CRY-1,T-CRY-2,T-CRY-3,T-CRY-4,T-CRY-5,T-CRY-6,T-GEN-1,T-GEN-2,T-GEN-3,T-GEN-4,T-GEN-5,T-GEN-6,T-STORE-2,T-STORE-3,T-STORE-4,T-STORE-5,T-STORE-6,T-STORE-7,T-STORE-9,T-VAULT-1,T-VAULT-2,T-MEM-1,T-MEM-2,T-MEM-3,T-MEM-4,T-MEM-5,T-MEM-6,T-MEM-7,T-ENG-2,T-ENG-3,T-ENG-4
           --logs logs/*.txt
       - name: Keep the arm64 test logs
         if: always()

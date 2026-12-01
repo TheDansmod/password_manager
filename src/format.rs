@@ -424,8 +424,10 @@ impl<'a> Iterator for Fields<'a> {
 pub struct FieldRef<'a> {
     /// The key (validated UTF-8).
     pub key: &'a [u8],
-    /// Flag bit 0.
-    pub sensitive: bool,
+    /// Flag bit 0, the legacy marker (Section 7.2): kept only so that a
+    /// parsed body is written back byte-identically. It has no meaning,
+    /// and nothing above `format` reads it.
+    pub legacy_marker: bool,
     /// The value (validated UTF-8; LF allowed).
     pub value: &'a [u8],
 }
@@ -481,7 +483,7 @@ fn read_field<'a>(r: &mut Reader<'a>, i: u32) -> Result<FieldRef<'a>, Error> {
     check_value(value, i)?;
     Ok(FieldRef {
         key,
-        sensitive: flags == 1,
+        legacy_marker: flags == 1,
         value,
     })
 }
@@ -643,19 +645,20 @@ impl<'a> BodyWriter<'a> {
         Ok(())
     }
 
-    /// Appends a field record to the current entry. A field before any
-    /// entry yields a body that [`BodyWriter::finish`] rejects.
+    /// Appends a field record to the current entry, with flag bit 0 set to
+    /// `legacy_marker`. A field before any entry yields a body that
+    /// [`BodyWriter::finish`] rejects.
     ///
     /// # Errors
     /// [`Error::Capacity`]; a length error if a length does not fit its
     /// field.
-    pub fn field(&mut self, key: &[u8], sensitive: bool, value: &[u8]) -> Result<(), Error> {
+    pub fn field(&mut self, key: &[u8], legacy_marker: bool, value: &[u8]) -> Result<(), Error> {
         let i = self.entries.saturating_sub(1);
         let key_len = u8::try_from(key.len()).map_err(|_| Error::KeyLength(i))?;
         let value_len = u16::try_from(value.len()).map_err(|_| Error::ValueLength(i))?;
         self.put(&[key_len])?;
         self.put(key)?;
-        self.put(&[u8::from(sensitive)])?;
+        self.put(&[u8::from(legacy_marker)])?;
         self.put(&value_len.to_le_bytes())?;
         self.put(value)?;
         self.fields = self.fields.checked_add(1).ok_or(Error::FieldCount(i))?;

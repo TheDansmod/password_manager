@@ -1,7 +1,9 @@
 //! M5 gate (spec Section 14.6): T-VAULT-1 (model-based test against a
 //! reference `BTreeMap`) and T-VAULT-2 (colliding operations leave model and
-//! file byte-identical). Also: import parsing and truncation (Section 15.5
-//! checklist), limits, capacity, the index, and the T-FUZZ-6 corpus seeds.
+//! file byte-identical), and the `vault` half of T-FMT-5 (every body
+//! `vault` emits carries the legacy marker 1). Also: import parsing and
+//! truncation (Section 15.5 checklist), limits, capacity, the index, and
+//! the T-FUZZ-6 corpus seeds.
 //!
 //! Test output carries no content (rule 9). Generated names, keys, and
 //! values are wrapped in `Txt`, whose `Debug` is `[REDACTED; n bytes]`, and
@@ -35,7 +37,7 @@ const PW: &str = "model test \u{e9}";
 
 // ------------------------------------------------------------ reference
 
-/// (key, sensitive, value).
+/// (key, legacy marker, value).
 type RField = (Vec<u8>, bool, Vec<u8>);
 /// The reference model: names in byte order, fields in insertion order.
 type Ref = BTreeMap<Vec<u8>, Vec<RField>>;
@@ -117,7 +119,7 @@ fn serialize(r: &Ref) -> Vec<u8> {
 #[derive(Clone)]
 enum Act {
     Add(Vec<u8>),
-    Set(Vec<u8>, Vec<u8>, bool, Vec<u8>),
+    Set(Vec<u8>, Vec<u8>, Vec<u8>),
     Unset(Vec<u8>, Vec<u8>),
     Mv(Vec<u8>, Vec<u8>),
     MvField(Vec<u8>, Vec<u8>, Vec<u8>),
@@ -170,16 +172,16 @@ fn ref_apply(r: &mut Ref, act: &Act, cap: usize) -> Result<usize, E> {
             }
             n.insert(name.clone(), vec![]);
         }
-        Act::Set(name, k, s, v) => {
+        Act::Set(name, k, v) => {
             invalid(key_err(k))?;
             invalid(value_err(v))?;
             let fs = n.get_mut(name).ok_or(E::NoEntry)?;
             if let Some(f) = fs.iter_mut().find(|f| ci(&f.0, k)) {
-                (f.1, f.2) = (*s, v.clone());
+                f.2.clone_from(v);
             } else if fs.len() >= usize::from(format::MAX_FIELDS) {
                 return Err(E::Invalid(F::FieldCount(0)));
             } else {
-                fs.push((k.clone(), *s, v.clone()));
+                fs.push((k.clone(), true, v.clone()));
             }
         }
         Act::Unset(name, k) => {
@@ -242,6 +244,11 @@ fn ref_apply(r: &mut Ref, act: &Act, cap: usize) -> Result<usize, E> {
     if body_len(&n) > room {
         return Err(E::Capacity);
     }
+    // Every successful operation rewrites the whole body, and every body
+    // `vault` emits carries the legacy marker 1 on every field (T-FMT-5).
+    for f in n.values_mut().flatten() {
+        f.1 = true;
+    }
     *r = n;
     Ok(count)
 }
@@ -250,7 +257,7 @@ fn ref_apply(r: &mut Ref, act: &Act, cap: usize) -> Result<usize, E> {
 fn model_apply(m: &mut Model<'_>, act: &Act) -> Result<usize, E> {
     match act {
         Act::Add(n) => m.add(n).map(|()| 0),
-        Act::Set(n, k, s, v) => m.set(n, k, *s, v).map(|()| 0),
+        Act::Set(n, k, v) => m.set(n, k, v).map(|()| 0),
         Act::Unset(n, k) => m.unset(n, k).map(|()| 0),
         Act::Mv(o, n) => m.mv(o, n).map(|()| 0),
         Act::MvField(n, o, k) => m.mvfield(n, o, k).map(|()| 0),
@@ -262,8 +269,8 @@ fn model_apply(m: &mut Model<'_>, act: &Act) -> Result<usize, E> {
     }
 }
 
-/// The model equals the reference: entries, fields, flags, order, index
-/// lookups, and the exact canonical body bytes.
+/// The model equals the reference: entries, fields, legacy markers, order,
+/// index lookups, and the exact canonical body bytes.
 fn same(m: &Model<'_>, r: &Ref, at: usize, bytes: bool) -> Result<(), TestCaseError> {
     prop_assert_eq!(m.len(), r.len(), "op {}: entry count", at);
     prop_assert_eq!(m.is_empty(), r.is_empty(), "op {}: is_empty", at);
@@ -277,8 +284,8 @@ fn same(m: &Model<'_>, r: &Ref, at: usize, bytes: bool) -> Result<(), TestCaseEr
                 "op {at}: entry {i} field {j}: key differs"
             );
             prop_assert!(
-                f.sensitive == *s,
-                "op {at}: entry {i} field {j}: flag differs"
+                f.legacy_marker == *s,
+                "op {at}: entry {i} field {j}: legacy marker differs"
             );
             prop_assert!(
                 f.value == v.as_slice(),
@@ -334,7 +341,7 @@ type GenEntry = (NameSel, Vec<(Txt, bool, Txt)>);
 #[derive(Clone, Debug)]
 enum Op {
     Add(NameSel),
-    Set(NameSel, KeySel, bool, Txt),
+    Set(NameSel, KeySel, Txt),
     Unset(NameSel, KeySel),
     Mv(NameSel, NameSel),
     MvField(NameSel, KeySel, KeySel),
@@ -397,10 +404,10 @@ fn import_ref(r: &Ref, gen_entries: &[GenEntry]) -> Ref {
 fn resolve(r: &Ref, op: &Op) -> Act {
     match op {
         Op::Add(n) => Act::Add(name_of(r, n)),
-        Op::Set(n, k, s, v) => {
+        Op::Set(n, k, v) => {
             let n = name_of(r, n);
             let k = key_of(r, &n, k);
-            Act::Set(n, k, *s, v.0.clone())
+            Act::Set(n, k, v.0.clone())
         }
         Op::Unset(n, k) => {
             let n = name_of(r, n);
@@ -578,8 +585,7 @@ fn import_entries() -> impl Strategy<Value = Vec<GenEntry>> {
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         3 => name_sel().prop_map(Op::Add),
-        8 => (target_sel(), key_sel(), any::<bool>(), value())
-            .prop_map(|(n, k, s, v)| Op::Set(n, k, s, v)),
+        8 => (target_sel(), key_sel(), value()).prop_map(|(n, k, v)| Op::Set(n, k, v)),
         2 => (target_sel(), key_sel()).prop_map(|(n, k)| Op::Unset(n, k)),
         2 => (name_sel(), name_sel()).prop_map(|(o, n)| Op::Mv(o, n)),
         2 => (target_sel(), key_sel(), key_sel()).prop_map(|(n, o, k)| Op::MvField(n, o, k)),
@@ -1226,14 +1232,80 @@ fn new_rejects_an_invalid_body() {
 fn set_replaces_in_place_and_keeps_the_key_spelling() {
     let mut r = sample();
     with_model(&r.clone(), |m| {
-        let act = Act::Set(s("bank"), s("PASSWORD"), false, s("new"));
+        let act = Act::Set(s("bank"), s("PASSWORD"), s("new"));
         check_act(m, &mut r, &act).expect("set");
         let e = m.get(b"bank").expect("bank");
         let f: Vec<_> = e.fields.collect();
         assert_eq!(f[1].key, b"password");
-        assert!(!f[1].sensitive);
+        assert!(f[1].legacy_marker);
         assert_eq!(f[1].value, b"new");
         assert_eq!(f.len(), 4);
+    });
+}
+
+/// The legacy markers of every field of `body`, in order.
+fn markers(body: &[u8]) -> Vec<bool> {
+    parse_body(body)
+        .expect("canonical body")
+        .flat_map(|e| e.fields.map(|f| f.legacy_marker))
+        .collect()
+}
+
+/// T-FMT-5 (`vault` half): a body whose fields carry the legacy marker 0
+/// opens as it is; every successful operation emits 1 on every field,
+/// also for the fields it does not touch, and `import` accepts a body with
+/// marker 0 and emits the merged fields with 1. A failing operation
+/// rewrites nothing.
+#[test]
+fn t_fmt_5_vault_emits_the_legacy_marker_1_on_every_field() {
+    let mut zero = sample();
+    for f in zero.values_mut().flatten() {
+        f.1 = false;
+    }
+    let n = zero.values().map(Vec::len).sum::<usize>();
+    assert!(n >= 8, "positive control: the fixture has fields");
+    let ops = [
+        Act::Add(s("zz new")),
+        Act::Set(s("bank"), s("password"), s("new")),
+        Act::Set(s("A"), s("new key"), s("v")),
+        Act::Unset(s("bank"), s("notes")),
+        Act::Mv(s("bank"), s("bank")),
+        Act::Mv(s("bank"), s("bank 2")),
+        Act::MvField(s("a"), s("user"), s("login")),
+        Act::Rm(s("A")),
+        Act::Import(
+            Ref::from([(s("new"), vec![(s("k"), false, s("v"))])]),
+            false,
+        ),
+    ];
+    for act in &ops {
+        let mut r = zero.clone();
+        with_model(&zero, |m| {
+            assert_eq!(markers(m.body()), vec![false; n], "opened as stored");
+            assert_eq!(m.body(), serialize(&zero), "opened byte-identical");
+            let failing = Act::Add(s("bank"));
+            assert_eq!(check_act(m, &mut r.clone(), &failing), Err(E::EntryExists));
+            assert_eq!(m.body(), serialize(&zero), "a failing operation rewrote");
+            if let Err(e) = check_act(m, &mut r, act) {
+                panic!("{}: {e:?}", act.kind());
+            }
+            let now = markers(m.body());
+            assert!(!now.is_empty(), "{}: fields left", act.kind());
+            assert!(
+                now.iter().all(|&b| b),
+                "{}: a marker 0 survived",
+                act.kind()
+            );
+        });
+    }
+    // An import of a marker-0 body into an empty vault.
+    let mut r = Ref::new();
+    with_model(&Ref::new(), |m| {
+        assert_eq!(
+            check_act(m, &mut r, &Act::Import(zero.clone(), false)),
+            Ok(zero.len())
+        );
+        assert_eq!(markers(m.body()), vec![true; n]);
     });
 }
 
@@ -1241,6 +1313,10 @@ fn set_replaces_in_place_and_keeps_the_key_spelling() {
 fn renames_to_self_are_not_collisions() {
     let mut r = sample();
     with_model(&r.clone(), |m| {
+        // The content is unchanged (`check_act` compares with the
+        // reference); the first rewrite only sets the legacy markers of
+        // the fixture's marker-0 fields to 1 (T-FMT-5).
+        check_act(m, &mut r, &Act::Mv(s("bank"), s("bank"))).expect("mv self");
         let before = m.body().to_vec();
         check_act(m, &mut r, &Act::Mv(s("bank"), s("bank"))).expect("mv self");
         assert_eq!(m.body(), before);
@@ -1281,22 +1357,19 @@ fn input_validation_is_checked_first_and_named() {
             (Act::Add(s("\u{a0}a")), F::NameWhitespace(0)),
             (Act::Add(s("a\u{3000}")), F::NameWhitespace(0)),
             (Act::Mv(s("nope"), s(" a")), F::NameWhitespace(0)),
-            (Act::Set(s("nope"), s(""), false, s("v")), F::KeyLength(0)),
+            (Act::Set(s("nope"), s(""), s("v")), F::KeyLength(0)),
             (
-                Act::Set(s("a"), s(&"k".repeat(65)), false, s("v")),
+                Act::Set(s("a"), s(&"k".repeat(65)), s("v")),
                 F::KeyLength(0),
             ),
-            (Act::Set(s("a"), vec![0xc3], false, s("v")), F::KeyUtf8(0)),
-            (Act::Set(s("a"), s("a\tb"), false, s("v")), F::KeyControl(0)),
+            (Act::Set(s("a"), vec![0xc3], s("v")), F::KeyUtf8(0)),
+            (Act::Set(s("a"), s("a\tb"), s("v")), F::KeyControl(0)),
             (
-                Act::Set(s("a"), s("k"), false, s(&"v".repeat(4097))),
+                Act::Set(s("a"), s("k"), s(&"v".repeat(4097))),
                 F::ValueLength(0),
             ),
-            (Act::Set(s("a"), s("k"), false, vec![0xff]), F::ValueUtf8(0)),
-            (
-                Act::Set(s("a"), s("k"), false, s("a\rb")),
-                F::ValueControl(0),
-            ),
+            (Act::Set(s("a"), s("k"), vec![0xff]), F::ValueUtf8(0)),
+            (Act::Set(s("a"), s("k"), s("a\rb")), F::ValueControl(0)),
             (Act::MvField(s("nope"), s("x"), s("")), F::KeyLength(0)),
         ];
         for (i, (act, e)) in cases.iter().enumerate() {
@@ -1308,10 +1381,10 @@ fn input_validation_is_checked_first_and_named() {
         let ok = [
             Act::Add(s(&"x".repeat(256))),
             Act::Add(s(&"\u{1f511}".repeat(64))),
-            Act::Set(s("a"), s(&"k".repeat(64)), true, s(&"v".repeat(4096))),
-            Act::Set(s("a"), s("multi"), false, s(&"\u{e9}".repeat(2048))),
-            Act::Set(s("a"), s("empty"), false, s("")),
-            Act::Set(s("a"), s(" spaced key "), false, s("l1\nl2")),
+            Act::Set(s("a"), s(&"k".repeat(64)), s(&"v".repeat(4096))),
+            Act::Set(s("a"), s("multi"), s(&"\u{e9}".repeat(2048))),
+            Act::Set(s("a"), s("empty"), s("")),
+            Act::Set(s("a"), s(" spaced key "), s("l1\nl2")),
             Act::Add(s("\u{202e}rtl")),
         ];
         for act in &ok {
@@ -1325,8 +1398,8 @@ fn missing_entries_and_fields() {
     let mut r = sample();
     with_model(&r.clone(), |m| {
         let cases = [
-            (Act::Set(s("nope"), s("k"), false, s("v")), E::NoEntry),
-            (Act::Set(s("Bank"), s("k"), false, s("v")), E::NoEntry),
+            (Act::Set(s("nope"), s("k"), s("v")), E::NoEntry),
+            (Act::Set(s("Bank"), s("k"), s("v")), E::NoEntry),
             (Act::Unset(s("nope"), s("k")), E::NoEntry),
             (Act::Unset(s("bank"), s("nope")), E::NoField),
             (Act::Mv(s("nope"), s("new")), E::NoEntry),
@@ -1349,16 +1422,16 @@ fn field_and_entry_limits() {
     let mut r = Ref::from([(s("e"), Vec::new())]);
     with_model(&r.clone(), |m| {
         for i in 0..64 {
-            let act = Act::Set(s("e"), s(&format!("k{i}")), false, s("v"));
+            let act = Act::Set(s("e"), s(&format!("k{i}")), s("v"));
             check_act(m, &mut r, &act).expect("field");
         }
-        let act = Act::Set(s("e"), s("k64"), false, s("v"));
+        let act = Act::Set(s("e"), s("k64"), s("v"));
         assert_eq!(
             check_act(m, &mut r, &act),
             Err(E::Invalid(F::FieldCount(0)))
         );
         // Replacing an existing field at the limit is fine.
-        check_act(m, &mut r, &Act::Set(s("e"), s("K63"), true, s("w"))).expect("replace");
+        check_act(m, &mut r, &Act::Set(s("e"), s("K63"), s("w"))).expect("replace");
     });
     // 10,000 entries: one more add or import entry is refused.
     let full: Ref = (0..format::MAX_ENTRIES)
@@ -1407,12 +1480,7 @@ fn capacity_is_a_clean_error() {
             continue;
         }
         for j in 0..10 {
-            let act = Act::Set(
-                name.clone(),
-                s(&format!("k{j}")),
-                true,
-                s(&"v".repeat(4096)),
-            );
+            let act = Act::Set(name.clone(), s(&format!("k{j}")), s(&"v".repeat(4096)));
             let before = m.body().to_vec();
             match check_act(&mut m, &mut r, &act) {
                 Ok(_) => {}
@@ -1558,7 +1626,9 @@ fn import_capacity_rule() {
             .map(|i| {
                 (
                     s(&format!("{tag}{i:03}")),
-                    vec![(s("v"), false, s(&"v".repeat(4000)))],
+                    // Marker 1, as `vault` writes it, so that the undo below
+                    // restores the same bytes (T-FMT-5).
+                    vec![(s("v"), true, s(&"v".repeat(4000)))],
                 )
             })
             .collect()

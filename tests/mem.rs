@@ -33,8 +33,8 @@ mod scan {
     const C1: &str = "CANARY-mem-C1-vault-8Qz";
     /// C2: typed (hidden, twice) in `set`.
     const C2: &str = "CANARY-mem-C2-typed-5Lw";
-    /// Typed with echo in `set` of a plain field.
-    const C5: &str = "CANARY-mem-C5-plain-3Hd";
+    /// C5: typed (hidden, twice, like every value) in `set` of a `note`.
+    const C5: &str = "CANARY-mem-C5-note-3Hd";
     const PROMPT: &str = "pwv> ";
     const CLIP_TIMEOUT: u64 = 5;
 
@@ -324,9 +324,9 @@ mod scan {
         assert!(p.expect(PROMPT));
         p.send("add site\n");
         assert!(p.answer("Field key (. to finish): ", "password"));
-        assert!(p.answer("gen [options]? ", "hidden"));
-        assert!(p.answer("Value (hidden): ", C1));
-        assert!(p.answer("Repeat: ", C1));
+        assert!(p.answer("gen [options]? [hidden] ", "hidden"));
+        assert!(p.answer("Value: ", C1));
+        assert!(p.answer("Again: ", C1));
         assert!(p.answer("Field key (. to finish): ", "."));
         assert!(p.expect(PROMPT));
         p.send("quit\n");
@@ -347,7 +347,7 @@ mod scan {
         (p, arena)
     }
 
-    /// `show`, `reveal`, `copy`, `set` (hidden, plain, generated), `gen`.
+    /// `show`, `reveal`, `copy`, `set` (hidden, twice, and generated), `gen`.
     /// Returns the two generated values: C3 (stored by `set --gen`) and C4
     /// (`gen`, never stored; on the clipboard if there is one).
     fn exercise(p: &mut Pty, clipboard: bool) -> (String, String) {
@@ -359,11 +359,12 @@ mod scan {
         run(p, "copy site password");
         assert_eq!(p.saw("Copied. Clearing in"), clipboard, "copy");
         p.send("set site pin\n");
-        assert!(p.answer("Value (hidden): ", C2));
-        assert!(p.answer("Repeat: ", C2));
+        assert!(p.answer("Value: ", C2));
+        assert!(p.answer("Again: ", C2));
         assert!(p.expect(PROMPT));
         p.send("set site note\n");
         assert!(p.answer("Value: ", C5));
+        assert!(p.answer("Again: ", C5));
         assert!(p.expect(PROMPT));
         run(p, "set site token --gen --len 24");
         p.send("reveal site token\n");
@@ -540,7 +541,7 @@ mod scan {
         let (mut p, arena) = session(&home, "300");
         p.send(&format!("add {N}\n"));
         assert!(p.answer("Field key (. to finish): ", K));
-        assert!(p.answer("gen [options]? [typed] ", "gen --len 27"));
+        assert!(p.answer("gen [options]? [hidden] ", "gen --len 27"));
         assert!(p.answer("Field key (. to finish): ", "."));
         assert!(p.expect(PROMPT));
         p.send(&format!("reveal {N} {K}\n"));

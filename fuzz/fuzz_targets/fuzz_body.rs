@@ -23,7 +23,7 @@ fuzz_target!(|data: &[u8]| {
     for e in entries {
         w.entry(e.name).unwrap();
         for f in e.fields {
-            w.field(f.key, f.sensitive, f.value).unwrap();
+            w.field(f.key, f.legacy_marker, f.value).unwrap();
         }
         n += 1;
     }

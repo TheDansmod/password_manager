@@ -29,10 +29,6 @@ import struct
 import subprocess
 import sys
 
-# Keys whose fields are sensitive by default (spec Section 9.3), compared
-# after folding A-Z only, as pwv does.
-SENSITIVE = {b"password", b"passphrase", b"pin", b"secret", b"otp", b"totp", b"cvv",
-             b"token", b"api key", b"recovery codes"}
 # Unicode White_Space, as Rust's char::is_whitespace (docs/FORMAT.md).
 WHITE = set(map(chr, [*range(9, 14), 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B),
                       0x2028, 0x2029, 0x202F, 0x205F, 0x3000]))
@@ -126,7 +122,7 @@ def convert(data):
                 bad.append("control character other than a line feed in a value")
             else:
                 seen.add(raw_key.lower())
-                out.append((raw_key, raw_key.lower() in SENSITIVE, raw_value))
+                out.append((raw_key, raw_value))
         problems.extend(f"entry {shown}: {b}" for b in dict.fromkeys(bad))
         if not bad:
             model.append((raw_name, out))
@@ -135,12 +131,14 @@ def convert(data):
 
 def encode(model):
     """The canonical body: entries in byte order of their names, fields in
-    their original order, zero padding to the next multiple of 4,096."""
+    their original order, zero padding to the next multiple of 4,096. Every
+    field's flags byte is 1: bit 0, the legacy marker, is set by every
+    writer (docs/FORMAT.md)."""
     content = bytearray()
     for name, fields in model:
         content += struct.pack("<H", len(name)) + name + struct.pack("<H", len(fields))
-        for key, sensitive, value in fields:
-            content += bytes([len(key)]) + key + bytes([int(sensitive)])
+        for key, value in fields:
+            content += bytes([len(key)]) + key + b"\x01"
             content += struct.pack("<H", len(value)) + value
     body = b"PWVB" + struct.pack("<II", len(content), len(model)) + bytes(content)
     return body + bytes(-len(body) % BLOCK)

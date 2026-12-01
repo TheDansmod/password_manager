@@ -7,7 +7,7 @@ use pwv::secmem::{DEFAULT_ARENA, MIN_ARENA, SecretSlot, SecureArena};
 use pwv::vault;
 use std::path::PathBuf;
 
-/// (key, sensitive, value).
+/// (key, legacy marker, value).
 pub type Field = (String, bool, String);
 /// Entries in canonical (sorted) order.
 pub type Model = Vec<(String, Vec<Field>)>;
@@ -49,7 +49,7 @@ pub fn read_body(body: &[u8]) -> Model {
         .map(|e| {
             let fields = e
                 .fields
-                .map(|f| (utf8(f.key), f.sensitive, utf8(f.value)))
+                .map(|f| (utf8(f.key), f.legacy_marker, utf8(f.value)))
                 .collect();
             (utf8(e.name), fields)
         })
@@ -95,8 +95,8 @@ pub fn unlock_model(file: &[u8], pw: &[u8]) -> Result<(Header, Model), vault::Er
     Ok((h, read_body(s.vault_a.expose())))
 }
 
-/// A small model exercising the text rules: Unicode names, sensitive
-/// flags, an LF in a value, an empty value, an entry without fields.
+/// A small model exercising the text rules: Unicode names, both legacy
+/// marker values, an LF in a value, an empty value, an entry without fields.
 pub fn sample_model() -> Model {
     let f = |k: &str, s: bool, v: &str| (k.to_owned(), s, v.to_owned());
     vec![
