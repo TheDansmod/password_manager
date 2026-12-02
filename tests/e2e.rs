@@ -1143,10 +1143,16 @@ fn t_e2e_13_removed_options_and_copy_without_a_field_are_refused() {
 
 /// What `line` printed in session `p`: the text between its echo and the
 /// next prompt. May hold content: compare it, never print it.
+///
+/// Read from the cursor on, not with [`Pty::between`], which searches the
+/// whole screen from its start: a command typed twice in one session
+/// (`show -c <code>` before and after a change) would otherwise yield the
+/// first run's output again.
 fn output_of(p: &mut Pty, line: &str) -> String {
-    run(p, line);
-    p.between(&format!("{line}\r\n"), PROMPT)
-        .expect("command output")
+    p.send(line);
+    p.send("\n");
+    assert!(p.expect(&format!("{line}\r\n")), "the command's echo");
+    p.upto(PROMPT).expect("command output")
 }
 
 /// What a one-shot `pwv <args>` printed after the master password, and

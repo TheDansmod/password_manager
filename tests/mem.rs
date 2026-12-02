@@ -262,6 +262,16 @@ mod scan {
         assert!(p.expect(PROMPT), "no prompt after a command");
     }
 
+    /// What `line` printed: the text between its echo and the next
+    /// prompt, read from the cursor on. Holds names and keys: compare it,
+    /// never print it.
+    fn output(p: &mut Pty, line: &str) -> String {
+        p.send(line);
+        p.send("\n");
+        assert!(p.expect(&format!("{line}\r\n")), "the command's echo");
+        p.upto(PROMPT).expect("command output")
+    }
+
     /// `__pause`, scan, SIGUSR1, back at the prompt.
     fn paused_scan(p: &mut Pty, canaries: &[Canary]) -> Scan {
         p.send("__pause\n");
@@ -568,18 +578,22 @@ mod scan {
         // (T-E2E-14), written from the model, so they are still only in
         // the arena below. The scans run after the clipboard expiry, when
         // C6 must be nowhere outside the arena either.
-        p.send("ls\n");
-        let code = p
-            .between("ls\r\n", &format!("  {N}\r\n"))
-            .expect("N's code");
-        let code = code.rsplit("\r\n").next().expect("N's line").to_owned();
+        // Each output is read from the cursor, after the command's echo
+        // and up to the next prompt: `between` reads once without
+        // waiting, so it could run before `pwv` has answered.
+        let ls = output(&mut p, "ls");
+        let name = format!("  {N}");
+        let code = ls.split("\r\n").find_map(|l| l.strip_suffix(name.as_str()));
+        let code = code.expect("N's code").to_owned();
         assert_eq!(code.len(), 3, "a code column");
-        assert!(p.expect(PROMPT));
-        p.send(&format!("show -c {code}\n"));
-        let num = p.between(&format!("{code}  {N}\r\n  "), &format!("  {K}\r\n"));
-        let num = num.expect("K's number");
+        let shown = output(&mut p, &format!("show -c {code}"));
+        assert!(shown.starts_with(&format!("{code}  {N}\r\n")), "N's line");
+        let key = format!("  {K}");
+        let num = shown
+            .split("\r\n")
+            .find_map(|l| l.strip_prefix("  ")?.strip_suffix(key.as_str()));
+        let num = num.expect("K's number").to_owned();
         assert_eq!(num.len(), 2, "a number column");
-        assert!(p.expect(PROMPT));
         let msg = format!("Copied \"{K}\" of \"{N}\". Clearing in {CLIP_TIMEOUT} s.");
         run(&mut p, &format!("copy -c {code}.{num}"));
         run(&mut p, &format!("copy {N} {K}"));
