@@ -1,18 +1,20 @@
 //! Pure parts of `cli` and `term` (M7): the tokenizer, the command and
 //! option parsers, display sanitisation, the pager's row accounting, `ls`
 //! matching, the master-password strength estimate, `doctor`'s checks, and
-//! the exit codes. Also the seed corpora of T-FUZZ-4 and T-FUZZ-5, and the
-//! truncation tests the Section 15.5 checklist asks for.
+//! the exit codes. Also the seed corpora of T-FUZZ-4 and T-FUZZ-5, the
+//! truncation tests the Section 15.5 checklist asks for, and T-DOC-2 (the
+//! manual, `src/help.txt`, against the command and global flag tables).
 //!
 //! Test data here is synthetic, so ordinary `String`/`Vec` are fine.
 
 use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 use pwv::cli::{
-    Args, BAD_SELECTOR, COMMANDS, Facts, MAX_ARGS, MIN_PASSWORD_BITS, SESSION_ONLY, Status, Swap,
-    contains_ci, doctor_report, gen_exit_code, gen_policy, parse_command, parse_selector,
-    strength_bits, swap_kind, tokenize, weakness,
+    Args, BAD_SELECTOR, COMMANDS, Facts, GLOBAL_FLAGS, HELP, MAX_ARGS, MIN_PASSWORD_BITS,
+    SESSION_ONLY, Status, Swap, contains_ci, doctor_report, gen_exit_code, gen_policy,
+    parse_command, parse_selector, strength_bits, swap_kind, tokenize, weakness,
 };
+use pwv::crypto::KdfParams;
 use pwv::r#gen::{self, Policy};
 use pwv::term::{Pages, is_unsafe, sanitize, width};
 use pwv::vault::{Code, Num};
@@ -1304,4 +1306,257 @@ fn fuzz_corpus_seeds_are_committed() {
         let got = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         assert_eq!(got, bytes, "{} is stale", path.display());
     }
+}
+
+// ------------------------------------------------------------- T-DOC-2
+
+/// The manual's sections (spec 5.8), in this order. They are its only
+/// lines that are not indented.
+const SECTIONS: &[&str] = &[
+    "NAME",
+    "SUMMARY",
+    "FIRST STEPS",
+    "SESSION OR ONE-SHOT",
+    "ENTRIES, FIELDS, AND CODES",
+    "COMMANDS",
+    "COMMAND OPTIONS",
+    "GLOBAL OPTIONS",
+    "FILES",
+    "CLIPBOARD",
+    "EXIT CODES",
+    "SEE ALSO",
+];
+
+/// The manual's sections: each heading with the lines under it.
+fn sections() -> Vec<(&'static str, Vec<&'static str>)> {
+    let mut out: Vec<(&str, Vec<&str>)> = Vec::new();
+    for line in HELP.lines() {
+        match out.last_mut() {
+            Some((_, body)) if line.is_empty() || line.starts_with(' ') => body.push(line),
+            _ => out.push((line, Vec::new())),
+        }
+    }
+    out
+}
+
+/// The lines of section `name`.
+fn section(name: &str) -> Vec<&'static str> {
+    let found = sections().into_iter().find(|s| s.0 == name);
+    found.unwrap_or_else(|| panic!("no section {name}")).1
+}
+
+/// The entry headings of section `name`: its lines indented by exactly
+/// two spaces, each joined with the lines after it that continue it
+/// (indented further and starting with `[`), white space squashed.
+fn headings(name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut open = false;
+    for line in section(name) {
+        let text = line.trim_start();
+        let indent = line.len() - text.len();
+        match out.last_mut() {
+            _ if indent == 2 => {
+                out.push(squash(text));
+                open = true;
+            }
+            Some(last) if open && indent > 2 && text.starts_with('[') => {
+                last.push(' ');
+                last.push_str(&squash(text));
+            }
+            _ => open = false,
+        }
+    }
+    out
+}
+
+/// The option entries' headings of section `name` (those starting with
+/// `-`), one per line.
+fn options_in(name: &str) -> String {
+    let entries = headings(name).into_iter().filter(|h| h.starts_with('-'));
+    entries.collect::<Vec<_>>().join("\n")
+}
+
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether `text` contains `word` with no letter, digit, `-` or `_`
+/// directly before or after it.
+fn mentions(text: &str, word: &str) -> bool {
+    let part = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
+    text.match_indices(word).any(|(at, _)| {
+        !part(text[..at].chars().next_back()) && !part(text[at + word.len()..].chars().next())
+    })
+}
+
+/// The commands the manual documents: all but the test-only ones.
+fn listed() -> impl Iterator<Item = &'static pwv::cli::CommandSpec> {
+    COMMANDS.iter().filter(|c| !c.help.is_empty())
+}
+
+/// T-DOC-2 (form): no line of `src/help.txt` is longer than 78 columns;
+/// every line is printable ASCII without trailing spaces (so the pager's
+/// width is exact and no line can carry a terminal escape); the sections
+/// of spec 5.8 are present, in order, and are the only lines that are not
+/// indented.
+#[test]
+fn t_doc_2_help_lines_fit_78_columns_and_sections_are_in_order() {
+    assert!(HELP.ends_with('\n') && !HELP.ends_with("\n\n"));
+    for (i, line) in HELP.lines().enumerate() {
+        let n = i + 1;
+        assert!(
+            line.len() <= 78,
+            "help.txt line {n} is longer than 78 columns"
+        );
+        assert!(
+            line.bytes().all(|b| (b' '..=b'~').contains(&b)),
+            "help.txt line {n}: not printable ASCII"
+        );
+        assert_eq!(line.trim_end(), line, "help.txt line {n}: trailing space");
+    }
+    let headings: Vec<&str> = sections().iter().map(|s| s.0).collect();
+    assert_eq!(headings, SECTIONS);
+}
+
+/// T-DOC-2 (coverage): the entries under COMMANDS are headed by exactly
+/// the usage lines of `COMMANDS`, in table order (a long one wrapped), so
+/// every command and alias is named; the entries under COMMAND OPTIONS
+/// name every command option and `-c` in their headings, and those under
+/// GLOBAL OPTIONS every global option and its environment variable.
+#[test]
+fn t_doc_2_help_names_every_command_option_and_variable() {
+    let usages: Vec<String> = listed()
+        .flat_map(|c| std::iter::once(c.usage).chain(c.codes.as_ref().map(|f| f.usage)))
+        .map(squash)
+        .collect();
+    assert_eq!(headings("COMMANDS"), usages);
+    let commands = headings("COMMANDS").join("\n");
+    for name in listed().flat_map(|c| c.names) {
+        assert!(mentions(&commands, name), "command `{name}` not named");
+    }
+    let options = options_in("COMMAND OPTIONS");
+    for c in listed() {
+        for (flag, _) in c.flags {
+            assert!(mentions(&options, flag), "`{flag}` not explained");
+        }
+    }
+    assert!(listed().any(|c| c.codes.is_some()));
+    assert!(mentions(&options, "-c"), "`-c` not explained");
+    let globals = options_in("GLOBAL OPTIONS");
+    for (flag, _, var) in GLOBAL_FLAGS {
+        assert!(mentions(&globals, flag), "`{flag}` not explained");
+        if let Some(var) = var {
+            assert!(mentions(&globals, var), "`{var}` not explained");
+        }
+    }
+    // Negative controls of the matcher.
+    assert!(!mentions("--lens", "--len") && !mentions("x--len", "--len"));
+    assert!(!mentions("tools", "ls") && mentions("(ls)", "ls"));
+}
+
+/// A `-c` selector `sel` fits the code form `usage`: an entry code where
+/// it names `<code>` alone, a field where it names `<code>.<nn>`.
+fn selector_fits(usage: &str, sel: &str) -> bool {
+    match parse_selector(sel.as_bytes()) {
+        Some((_, Some(_))) => usage.contains("<code>.<nn>"),
+        Some((_, None)) => usage.contains("-c <code> ") || usage.ends_with("-c <code>"),
+        None => false,
+    }
+}
+
+/// Checks the option values of one example the way the commands do: the
+/// generator policy, the KDF parameters, and `--on-conflict`.
+fn check_values(line: &str, buf: &[u8], cmd: &pwv::cli::Cmd) {
+    if cmd.spec.flags.iter().any(|f| f.0 == "--len") {
+        let policy = gen_policy(cmd, buf).unwrap_or_else(|e| panic!("`{line}`: {e}"));
+        assert!(policy.validate().is_ok(), "`{line}`: invalid policy");
+    }
+    let num = |flag| {
+        cmd.opt(buf, flag)
+            .map(|v| std::str::from_utf8(v).expect("ascii"))
+    };
+    let num = |flag| num(flag).map(|v| v.parse::<u32>().expect("a number"));
+    if cmd.spec.flags.iter().any(|f| f.0 == "--kdf-memory") {
+        let d = KdfParams::DEFAULT;
+        let m = num("--kdf-memory").map_or(d.m_kib, |m| m * 1024);
+        let ok = KdfParams::for_write(m, num("--kdf-time").unwrap_or(d.t));
+        assert!(ok.is_ok(), "`{line}`: KDF parameters out of range");
+    }
+    let conflict = cmd.opt(buf, "--on-conflict");
+    assert!(
+        matches!(conflict, None | Some(b"abort" | b"suffix")),
+        "`{line}`: --on-conflict"
+    );
+}
+
+/// T-DOC-2 (examples): every example parses as pwv would parse it. A
+/// line that starts, after its indentation, with `pwv> ` is a session
+/// command: it parses with `parse_command` after `tokenize`, is not
+/// `init` or `import` (refused in a session), and a `-c` selector has the
+/// form its command needs. A line that starts with `$ pwv `, or a shell
+/// line `$ ... | pwv ...`, is a one-shot invocation: global options from
+/// `GLOBAL_FLAGS` with their values, then nothing (a session) or a command
+/// that parses and has no `-c` (spec A-1). Option values are valid. Under
+/// COMMANDS, every command has an example, and each command with a `-c`
+/// form has one with a name and one with a code.
+#[test]
+fn t_doc_2_help_examples_parse() {
+    let (mut session, mut one_shot) = (0, 0);
+    let mut seen: Vec<(&str, bool)> = Vec::new();
+    for (heading, body) in sections() {
+        for line in body.iter().map(|l| l.trim_start()) {
+            let shell = line.strip_prefix("$ ").and_then(|l| {
+                l.strip_prefix("pwv ")
+                    .or_else(|| l.split_once("| pwv ").map(|(_, r)| r))
+            });
+            let words = match (line.strip_prefix("pwv> "), shell) {
+                (Some(cmd), _) => {
+                    session += 1;
+                    cmd.to_owned()
+                }
+                (None, Some(rest)) => {
+                    one_shot += 1;
+                    let mut t = toks(rest).unwrap_or_else(|e| panic!("`{line}`: {e}"));
+                    while t.first().is_some_and(|a| a.starts_with("--")) {
+                        let flag = GLOBAL_FLAGS.iter().find(|f| f.0 == t[0]);
+                        let flag = flag.unwrap_or_else(|| panic!("`{line}`: unknown option"));
+                        let n = if flag.1 { 2 } else { 1 };
+                        assert!(t.len() >= n, "`{line}`: {} needs a value", flag.0);
+                        t.drain(..n);
+                    }
+                    if t.is_empty() {
+                        continue; // starts a session
+                    }
+                    quote(&t)
+                }
+                (None, None) => continue,
+            };
+            let (name, pos, buf, cmd) = parse(&words).unwrap_or_else(|e| panic!("`{line}`: {e}"));
+            if shell.is_some() {
+                assert!(!cmd.coded(), "`{line}`: -c in a one-shot command");
+            } else {
+                assert!(!["init", "import"].contains(&name.as_str()), "`{line}`");
+            }
+            if let (true, Some(form)) = (cmd.coded(), &cmd.spec.codes) {
+                assert!(selector_fits(form.usage, &pos[0]), "`{line}`: selector");
+            }
+            check_values(line, &buf, &cmd);
+            if heading == "COMMANDS" {
+                seen.push((cmd.spec.names[0], cmd.coded()));
+            }
+        }
+    }
+    assert!(session >= 30 && one_shot >= 15, "too few examples");
+    for c in listed() {
+        let name = c.names[0];
+        assert!(seen.contains(&(name, false)), "no example of `{name}`");
+        if c.codes.is_some() {
+            assert!(seen.contains(&(name, true)), "no `-c` example of `{name}`");
+        }
+    }
+    // Negative controls of the selector check.
+    assert!(selector_fits("show (cat) -c <code>", "abc"));
+    assert!(!selector_fits("show (cat) -c <code>", "abc.12"));
+    assert!(!selector_fits("copy (cp) -c <code>.<nn>", "abc"));
+    assert!(selector_fits("copy (cp) -c <code>.<nn>", "ABC.07"));
 }

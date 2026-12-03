@@ -177,6 +177,8 @@ IDS = [
      + t("tests/cli.rs", "t_e2e_16_code_option_grammar", "t_e2e_16_selectors")
      + t("tests/clip.rs", "t_e2e_16_copy_by_code")),
     ("T-E2E-17", "0.1.0", t("tests/e2e.rs", "t_e2e_17_codes_are_session_only")),
+    ("T-E2E-18", "0.1.0", t("tests/e2e.rs",
+                            "t_e2e_18_help_without_a_vault_prints_the_manual_paged")),
     # 14.8
     ("T-CLIP-1", "M7", t("tests/clip.rs", "t_clip_1_copy_sets_the_history_exclusion_hint")),
     ("T-CLIP-2", "M7", t("tests/clip.rs", "t_clip_2_clipboard_is_cleared_after_the_timeout")),
@@ -258,6 +260,10 @@ IDS = [
     # 14.14
     ("T-DOC-1", "0.1.0", t("tests/eng.rs", "t_doc_1_retired_log_gone_and_changelog_present",
                            "selftest_retired_log_matcher")),
+    ("T-DOC-2", "0.1.0", t("tests/cli.rs",
+                           "t_doc_2_help_lines_fit_78_columns_and_sections_are_in_order",
+                           "t_doc_2_help_names_every_command_option_and_variable",
+                           "t_doc_2_help_examples_parse")),
 ]
 
 ID_RE = re.compile(r"\bT-[A-Z0-9]+-(?:\d+|\*)")

@@ -20,6 +20,10 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `help` is a full manual, paged: what pwv is and what it protects
+  against, first steps, sessions and one-shot commands, codes and quoting,
+  every command with examples, every option with its range, default and
+  implications, files, the clipboard, and exit codes.
 - All values are hidden: `show` prints an entry's field keys only, and
   `reveal` is the only command that displays a value.
 - `copy` needs a field: `copy <name> <field>`.

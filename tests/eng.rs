@@ -39,6 +39,10 @@ const SRC_FILES: &[&str] = &[
     "sys.rs",
 ];
 
+/// The other files of `src/` (spec Section 4, "Repository layout"): the
+/// embedded word list and its licence, and the manual `help` prints.
+const SRC_DATA: &[&str] = &["wordlist.txt", "wordlist.LICENSE", "help.txt"];
+
 /// Modules allowed to contain `unsafe` (spec Section 3, principle 5).
 const UNSAFE_MODULES: &[&str] = &["sys", "secmem", "alloc"];
 
@@ -388,6 +392,8 @@ fn global_state_violations(src: &str) -> Vec<(usize, String)> {
     bad
 }
 
+/// `src/` holds exactly the modules of Section 4 and the data files of
+/// [`SRC_DATA`], and no subdirectory.
 #[test]
 fn t_eng_layout_src_files_exact() {
     let mut found: Vec<String> = fs::read_dir(src_dir())
@@ -398,14 +404,17 @@ fn t_eng_layout_src_files_exact() {
                 .to_string_lossy()
                 .into_owned()
         })
-        .filter(|n| n.ends_with(".rs"))
         .collect();
     found.sort();
-    let mut want: Vec<String> = SRC_FILES.iter().map(|s| (*s).to_owned()).collect();
+    let mut want: Vec<String> = SRC_FILES
+        .iter()
+        .chain(SRC_DATA)
+        .map(|s| (*s).to_owned())
+        .collect();
     want.sort();
     assert_eq!(
         found, want,
-        "src/ must contain exactly the modules of Section 4"
+        "src/ must contain exactly the modules and data files of Section 4"
     );
 }
 

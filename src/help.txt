@@ -1,0 +1,475 @@
+NAME
+  pwv - an offline password vault for the Linux terminal
+
+SUMMARY
+  pwv keeps your passwords and other secrets in one encrypted file on your
+  own machine. It has no network access, no cloud, no browser extension and
+  no GUI: you run it in a terminal, either as a session (pwv) or one command
+  at a time (pwv <command>).
+
+  Usage: pwv [global options] [command [arguments]]
+
+  It protects against: anyone with a copy of the vault file or backups,
+  undetected tampering or rollback of the file, secrets left in swap, core
+  dumps or freed memory, and your other programs reading pwv's memory. It
+  cannot protect against malware already running as you, root, the kernel
+  or physical access. Details: docs/THREAT_MODEL.md.
+
+  This manual is paged: Enter shows the next page, q stops.
+
+FIRST STEPS
+  1. Run pwv doctor and fix what it reports. It checks memory locking,
+     swap, hibernation, core dumps, ptrace and the vault location, each
+     with a remedy.
+
+      $ pwv doctor
+
+  2. Create the vault. pwv offers a generated 6-word passphrase (about
+     106 bits). Take it, write it down and keep it somewhere safe: there
+     is no recovery, and without it the vault cannot be opened.
+
+      $ pwv init
+
+  3. Start a session with pwv. It asks for the master password once, then
+     shows the prompt pwv> where you type commands.
+
+  An example session; you type what follows pwv> and each question. The
+  codes (kqr, 07, 52) are random and differ in every session.
+
+      $ pwv
+      pwv> add github
+      Field key (. to finish): username
+      Value: hidden or gen [options]? [hidden]
+      Value:
+      Again:
+          (the value is typed twice, hidden; Enter alone means hidden)
+      Field key (. to finish): password
+      Value: hidden or gen [options]? [hidden] gen --words 6
+      Entropy: 105.9 bits
+      Field key (. to finish): .
+      Added "github" as kqr.
+      pwv> ls
+      kqr  github
+      pwv> show -c kqr
+      kqr  github
+        07  username
+        52  password
+          (keys only: values are never shown here)
+      pwv> copy -c kqr.52
+      Copied "password" of "github". Clearing in 10 s.
+      pwv> quit
+
+SESSION OR ONE-SHOT
+  A session (pwv) unlocks the vault once and runs many commands. Use it
+  for anything more than a single lookup. Only a session has codes.
+
+  A one-shot command (pwv <command> ...) unlocks the vault, runs the one
+  command and exits, so it asks for the master password every time. Its
+  arguments, such as entry names, are visible to other programs (other
+  users' too) in the process list, and are kept in your shell history.
+  Values are never given as arguments: they are always typed hidden or
+  generated.
+
+  Codes work only in a session. Every unlock assigns new random codes, so
+  a code from an earlier run would select a different entry. pwv therefore
+  refuses -c in a one-shot command (exit 1) before it asks for anything.
+
+  Idle lock: when no input arrives at any prompt for --idle-timeout
+  seconds (300 by default), pwv clears the clipboard, wipes its memory and
+  exits with code 0. This includes the pager's pause and the prompts of
+  one-shot commands. In a session, Ctrl-C cancels the current command and
+  returns to the prompt; Ctrl-D, like quit, ends the session.
+
+ENTRIES, FIELDS, AND CODES
+  An entry has a name and up to 64 fields; a vault holds up to 10,000
+  entries. A field is a key (such as username or password) and a value.
+  Names are 1 to 256 bytes with no leading or trailing white space, keys
+  1 to 64 bytes, values up to 4,096 bytes; no control characters. Two
+  entries cannot have the same name. Keys are found ignoring the case of
+  ASCII letters, so two keys of one entry cannot differ only in that.
+
+  Values are never shown, except by reveal. ls lists names, show lists
+  keys, and copy puts a value on the clipboard without displaying it.
+  Every value is entered hidden, twice, unless it is generated. Names and
+  keys are printed with unsafe characters, such as direction overrides,
+  shown as escapes (\u{202e}), so imported data cannot fool the terminal.
+
+  Codes. In a session, every entry gets a code of 3 letters (such as kqr)
+  and every field a number of 2 digits (such as 52), unique within its
+  entry. ls and show print them. With -c, commands take a code instead of
+  a name: <code> for an entry, <code>.<nn> for a field (kqr.52). Codes
+  are random, assigned when the vault is unlocked, never stored, and
+  accepted in upper or lower case. They stay fixed for the session: mv
+  keeps an entry's code, mvfield and replacing a value keep a field's
+  number. The code of a removed entry or field is never used again in
+  that session, so a code you read earlier never selects anything else.
+  In the rare case that a session runs out of unused codes, pwv refuses
+  to create entries or fields until you quit and start it again.
+
+  Quoting, in a session: arguments are separated by spaces. Use double
+  quotes for a name with spaces ("my bank"). Inside or outside quotes, \"
+  is a quote and \\ a backslash; any other backslash is an error. ""
+  is an empty argument. A bare -- ends the options, so -- -c is the name
+  -c. In a one-shot command your shell does the quoting instead.
+
+COMMANDS
+  init [--kdf-memory MiB] [--kdf-time t] [--accept-weak-password]
+      Creates a new vault at the vault path (see FILES); refuses if one
+      exists. Asks whether to use a generated passphrase (the default),
+      shows it once, clears the screen and has you type it back. A
+      password of your own is typed twice and must pass the strength
+      check. Only as a one-shot command.
+
+      $ pwv init
+      $ pwv init --kdf-memory 512 --kdf-time 4
+
+  ls [pattern]
+      Lists the entry names that contain pattern, ignoring letter case,
+      or all names. No wildcards. In a session each line is
+      <code>  <name>. Paged.
+
+      pwv> ls
+      pwv> ls bank
+      $ pwv ls mail
+
+  show (cat) <name>
+  show (cat) -c <code>
+      Prints the entry's name, then one line per field with its key and,
+      in a session, its number. Never prints any part of a value, not
+      even its length. Paged.
+
+      pwv> show github
+      pwv> cat "my bank"
+      pwv> show -c kqr
+
+  reveal <name> <field>
+  reveal -c <code>.<nn>
+      Prints one value, then waits for Enter and clears the screen and
+      the scrollback. The only command that displays a stored value, and
+      deliberately without a short alias. Some terminals keep their own
+      copy (docs/THREAT_MODEL.md).
+
+      pwv> reveal github password
+      pwv> reveal -c kqr.52
+
+  copy (cp) <name> <field>
+  copy (cp) -c <code>.<nn>
+      Puts one value on the clipboard and says which: Copied "<key>" of
+      "<name>". The field is required; there is no default field. The
+      clipboard is cleared after --clip-timeout seconds (see CLIPBOARD).
+      A one-shot copy waits until then; Enter clears it early.
+
+      pwv> copy github password
+      pwv> cp -c kqr.52
+      $ pwv copy github password
+
+  add <name>
+      Creates an entry and asks for its fields one by one: a key, then
+      Enter (or hidden) to type the value hidden, twice, or gen [options]
+      to generate it with the gen options below. A key of . finishes and
+      saves. Ctrl-C cancels and saves nothing. Refuses an existing name,
+      and notes a name that differs only in letter case. In a session it
+      prints the new entry's code.
+
+      pwv> add github
+      pwv> add "my bank"
+
+  set <name> <field> [--gen [options]]
+  set -c <code>.<nn> [--gen [options]], or set -c <code> <field>
+      [--gen [options]]
+      Creates a field or replaces its value: typed hidden, twice, or
+      generated with --gen. Replacing asks first: Replace the value of
+      "<key>" in "<name>"? [y/N]. With --gen the value is generated (and
+      its entropy shown) before the question, and stored only after y.
+
+      pwv> set github password --gen --len 24
+      pwv> set "my bank" pin
+      pwv> set -c kqr.52 --gen --words 5
+      pwv> set -c kqr recovery
+
+  unset <name> <field>
+  unset -c <code>.<nn>
+      Removes a field after asking: Remove "<key>" from "<name>"? [y/N].
+
+      pwv> unset github recovery
+      pwv> unset -c kqr.31
+
+  mv <old> <new>
+  mv -c <code> <new>
+      Renames an entry. Refuses if another entry has the new name. The
+      entry keeps its code. Asks nothing: a rename can be undone.
+
+      pwv> mv github "github work"
+      pwv> mv -c kqr gh
+
+  mvfield <name> <old> <new>
+  mvfield -c <code>.<nn> <new>
+      Renames a field's key; it keeps its value and its number. Refuses
+      if the entry has another field with that key; changing only the
+      letter case is allowed. Asks nothing.
+
+      pwv> mvfield github username login
+      pwv> mvfield -c kqr.07 login
+
+  rm <name>
+  rm -c <code>
+      Deletes an entry with all its fields. You must type the entry's
+      exact name to confirm, also with -c. The backups still hold it
+      until later saves replace them (see FILES).
+
+      pwv> rm github
+      pwv> rm -c kqr
+
+  gen [--len L] [--classes luds] [--symbols S] [--no-ambiguous]
+      [--words k] [--sep c] [--show]
+      Generates a random password or passphrase, prints its entropy and
+      copies it to the clipboard. Stores nothing and needs no vault. Use
+      it for a password you set elsewhere, then store it with set.
+
+      $ pwv gen
+      pwv> gen --words 6 --show
+      pwv> gen --len 32 --classes lud
+
+  passwd [--kdf-memory MiB] [--kdf-time t] [--accept-weak-password]
+      [--purge-backups]
+      Changes the master password: asks for the current one, then a new
+      one as init does, and re-encrypts the vault with a new salt and a
+      new key. Without the --kdf options the vault keeps its current key
+      derivation cost.
+
+      pwv> passwd
+      $ pwv passwd --purge-backups
+      pwv> passwd --kdf-memory 1024
+
+  import --from-stdin [--on-conflict abort|suffix]
+      Adds the entries of a pwv body (docs/FORMAT.md) read from a pipe,
+      for example the output of a converter from another password
+      manager. Checked strictly; on any error, or a name that exists,
+      nothing is imported. Prints the number of entries imported. Only as
+      a one-shot command, since standard input must be a pipe.
+
+      $ my-converter | pwv import --from-stdin
+      $ my-converter | pwv import --from-stdin --on-conflict suffix
+
+  doctor
+      Checks this machine's security settings and prints pass, warn or
+      FAIL for each, with a remedy. Exits 1 if any check fails. Needs no
+      master password. Paged.
+
+      $ pwv doctor
+
+  help
+      Shows this manual, paged. Needs no vault and no master password.
+
+      $ pwv help
+      pwv> help
+
+  quit (exit, lock)
+      Clears the clipboard if it still holds pwv's copy, wipes pwv's
+      memory and exits. Ctrl-D does the same.
+
+      pwv> quit
+
+COMMAND OPTIONS
+  --kdf-memory MiB  (init, passwd; 64 to 4096; default 256 for init, the
+      vault's current value for passwd)
+      Memory used to turn the master password into a key (Argon2id). It
+      is the cost of every guess for an attacker with your vault file,
+      and of every unlock for you: 256 MiB takes a moment on a modern
+      machine. More memory makes guessing dearer, but every machine
+      that opens the vault needs that much free memory. pwv tries to lock
+      it in RAM; doctor reports whether the limit allows that (KDF memory
+      lockable), and --require-locked-kdf makes it a requirement.
+
+  --kdf-time t  (init, passwd; 3 to 20 passes; default 3, or the vault's
+      current value for passwd)
+      Passes over that memory. Each pass adds the same time again, for
+      the attacker and for every unlock.
+
+  --accept-weak-password  (init, passwd)
+      A password of your own must have at least 16 characters and an
+      estimated strength of at least 10^14 guesses (about 46.5 bits). The
+      estimate penalises repeats, sequences, keyboard walks, dictionary
+      words (also in "leet" spelling such as P@ssw0rd), years and common
+      separators. It is a heuristic: it catches common patterns, not every
+      weak password. This option lets a weaker password through, but only
+      after you type the sentence "I accept a weak master password". The
+      generated passphrase avoids the question.
+
+  --purge-backups  (passwd)
+      Each backup (vault.pwv.1 to .5) is a complete earlier copy of the
+      vault, encrypted under the password that was current then. After
+      passwd they still open with the old password, until five more saves
+      have replaced them. If the old password may be known, use this
+      option: it deletes the backups once the vault is safely saved under
+      the new password. Copies elsewhere (other disks, sync, backups of
+      your home directory) are not affected and still open with the old
+      password. Deleting a file does not overwrite its blocks on disk.
+
+  --gen  (set)
+      Generates the value instead of reading it; takes the generator
+      options below.
+
+  --len L, --classes luds, --symbols S, --no-ambiguous  (gen, set --gen,
+      and add's gen answer)
+      A password of L characters (8 to 128; default 20) from the classes
+      given: l lower case, u upper case, d digits, s symbols (default
+      luds). Every listed class appears at least once. --symbols sets the
+      symbol class (default: all 32 ASCII punctuation characters; no
+      letters, digits, spaces or repeats). --no-ambiguous leaves out
+      I l 1 O 0 \ ` ' and ". Every allowed password is equally likely.
+
+  --words k, --sep c  (gen, set --gen, and add's gen answer)
+      A passphrase of k words (4 to 16; default 6) from a list of 205,690
+      words, joined by c (default -; one printable ASCII character, not
+      a-z). Cannot be combined with the password options.
+
+      Entropy (how many guesses an attacker needs: 2 to this power):
+        default, 20 characters                130.9 bits
+        --len 16                              104.6 bits
+        --len 20 --classes lud                119.0 bits
+        --len 20 --no-ambiguous               128.0 bits
+        --words 4                              70.6 bits
+        --words 6                             105.9 bits
+        --words 8                             141.2 bits
+
+      pwv> gen --symbols !@#% --len 24
+      pwv> gen --words 5 --sep .
+
+  --show  (gen)
+      Also prints the generated value, which then stays on the screen
+      and in the scrollback. Without it the value is only copied.
+
+  --from-stdin  (import)
+      Required: reads the entries from standard input, which must be a
+      pipe; a terminal or a regular file is refused, so the plain text
+      never has to be written to disk.
+
+  --on-conflict abort|suffix  (import; default abort)
+      What to do when an imported name already exists: abort imports
+      nothing; suffix imports it as "<name> (imported)", and still
+      refuses if that name is also taken or longer than 256 bytes.
+
+  -c  (show, reveal, copy, set, unset, mv, mvfield, rm; session only)
+      The first argument is a code, <code> or <code>.<nn>, instead of a
+      name (see ENTRIES, FIELDS, AND CODES). Without -c an argument is
+      always a name, even one that looks like a code. A malformed code
+      gives a fixed message that does not repeat what you typed.
+
+GLOBAL OPTIONS
+  These come before the command, as in pwv --idle-timeout 60 ls.
+
+  --vault <path>  (or the environment variable PWV_VAULT)
+      Default: $XDG_DATA_HOME/pwv/vault.pwv, or
+      ~/.local/share/pwv/vault.pwv. Use another vault file, for example a
+      second one for work. Its directory must be yours and private, as
+      for the default (see FILES). An empty value is an error, never a
+      fall-back to the default vault.
+
+      $ pwv --vault ~/vaults/work.pwv init
+      $ pwv --vault ~/vaults/work.pwv ls
+
+  --idle-timeout <s>  (default 300; 30 to 3600)
+      Lock and exit after this many seconds without input (see SESSION
+      OR ONE-SHOT). Shorter is safer if you walk away from the terminal.
+
+      $ pwv --idle-timeout 60
+
+  --clip-timeout <s>  (default 10; 5 to 300)
+      How long a copied value stays on the clipboard (see CLIPBOARD).
+      Longer gives other programs more time to read it.
+
+      $ pwv --clip-timeout 30 copy github password
+
+  --arena-size <KiB>  (default 1024; 256 to 6144)
+      Size of the locked memory that holds every secret. About half of it
+      holds the vault: the default fits about 500 KiB, some 3,000 typical
+      entries. Raise it when pwv says the vault is too large for secure
+      memory, and pass it every time after that. It must fit the memory
+      lock limit (doctor: Arena lockable).
+
+      $ pwv --arena-size 4096
+
+  --allow-unlocked-memory
+      Run even if the secret memory cannot be locked in RAM; without this
+      option pwv refuses to start (exit 4). The prompt then reads
+      pwv [memory not locked]>. The risk: the kernel may write secrets to
+      swap, or to a hibernation image, where they outlive the session.
+      Prefer raising the limit (doctor shows how).
+
+  --require-locked-kdf
+      Refuse (exit 4) when the key derivation's memory cannot be locked
+      in RAM. By default pwv goes on with a notice. That memory is derived
+      from the master password: if it reaches unencrypted swap, an
+      attacker can test guesses there far faster than against the file.
+      The default 256 MiB exceeds the usual 8 MiB limit, so this option
+      needs a raised limit (LimitMEMLOCK= or /etc/security/limits.d/).
+
+  --allow-foreign-fs
+      Allow a vault or state directory on NTFS, FAT, exFAT, any FUSE
+      filesystem, or 9p (the Windows drives of WSL2). Their permission
+      bits are not real, so other users, or Windows, may read or replace
+      the file. Owner and mode are still checked.
+
+  --no-color  (or the environment variable NO_COLOR, set and not empty)
+      No bold or dim text. Styling is also off when TERM is unset or
+      dumb.
+
+FILES
+  vault.pwv
+      The vault, by default in $XDG_DATA_HOME/pwv/, else
+      ~/.local/share/pwv/. Encrypted; useless without the master
+      password. To back it up, copy it anywhere.
+  vault.pwv.1 to vault.pwv.5
+      The five previous versions, .1 the newest, rotated on every save.
+      To restore one, copy it over vault.pwv while no session is open.
+  vault.pwv.lock
+      Held while a session or command has the vault open: only one at a
+      time can.
+  $XDG_STATE_HOME/pwv/state, else ~/.local/state/pwv/state
+      The last version number this machine saved, per vault. A vault
+      older than that (for example a restored backup) gets a rollback
+      warning, and opens only if you type yes; otherwise pwv exits with
+      code 3. A damaged state file is refused (exit 3): inspect or delete
+      it.
+
+  Directories and files must belong to you and be private (no access
+  for group or others: modes 0700 and 0600); pwv refuses anything else
+  and prints the chmod to run (exit 4). It creates missing directories
+  with mode 0700. Empty or relative XDG variables are ignored; the state
+  file needs HOME or XDG_STATE_HOME.
+
+CLIPBOARD
+  copy and gen put the value on the clipboard (never the primary
+  selection) for --clip-timeout seconds, 10 by default. Then, and also
+  whenever pwv exits, it clears the clipboard if it still holds that
+  value; something you copied since is left alone. While the value is
+  on the clipboard, the clipboard library also holds a copy in ordinary
+  memory, which is why the default is short. A one-shot copy waits until
+  the time is up (Enter clears early): on X11 the copy lasts only as long
+  as pwv runs.
+
+  History: pwv marks the copy with KDE's password-manager hint, so
+  clipboard managers that honour it (such as Klipper) keep it out of
+  their history. Others may record it; doctor's Clipboard history line
+  says what to expect on your desktop.
+
+  Wayland: pwv needs a compositor with the data-control protocol. GNOME's
+  does not have it, so on GNOME pwv uses XWayland. Without any clipboard,
+  copy and gen fail with exit code 4 (gen --show prints the value first).
+
+EXIT CODES
+  0  success, also after q at the pager, the idle lock or Ctrl-D
+  1  user error: a wrong command or argument, a refused confirmation, no
+     vault yet (or one already there, for init), a vault too large for
+     --arena-size
+  2  wrong master password or damaged vault (deliberately the same)
+  3  integrity or rollback refusal, or a damaged state file
+  4  environment refusal: permissions, memory locking, filesystem, no
+     terminal or no clipboard
+  5  internal error
+
+SEE ALSO
+  README.md               overview, installation and comparison
+  docs/THREAT_MODEL.md    what pwv protects against, and what it cannot
+  docs/FORMAT.md          the vault file format, byte by byte
