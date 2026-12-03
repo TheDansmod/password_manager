@@ -39,6 +39,8 @@ T-COV-4).
 | `src/store.rs:310` | line | 2026-11-17 | The file grew between `fstat` and the read: a writer outside the lock protocol racing this read. Defensive (fails closed as `FileLength`); a deterministic test would need a concurrent writer timed between two syscalls. |
 | `src/store.rs:484` | line | 2026-11-17 | `link(2)` failing with anything but `NOENT` / `PERM` / `OPNOTSUPP` / `NOSYS` (all tested; `PERM` through the step hook and on vfat): `EMLINK`, `ENOSPC`, `EIO`, or `EEXIST` from a file created at `.1` by someone else after the rotation. Not reproducible without fault injection; the save fails before the vault is touched. |
 | `src/vault.rs:354` | line | 2026-11-17 | `user()` maps `BodyWriter` errors of a rewrite. Every input is validated before `emit` (`input_validation_is_checked_first_and_named`) and the items come from a canonical body, so only `Capacity` (line 353, tested) can occur; the `Invalid` arm is defensive. |
+| `src/vault.rs:572` | function | 2026-12-03 | The `map_err` closure of `pick`. `n` was converted from a `usize` (line 561), and `v % n < n`, so `usize::try_from(v % n)` never fails and the closure never runs. A checked conversion is kept because `as` casts are refused by the lints (`cast_possible_truncation`). |
+| `src/vault.rs:604` | line | 2026-12-03 | The `CodesExhausted` after `fresh`'s loop. `pick` returns `k < free`, where `free` is the sum of the words' `count_zeros`, and the loop subtracts each word's zeros until `k < zeros`, so it always returns inside the loop. The line fails closed if that invariant ever breaks. Exhaustion itself is the earlier `free == 0` return, which is tested (`fresh_codes_exhaust_the_scope_and_pick_is_bounded`). |
 
 ## Heap copies
 

@@ -1218,4 +1218,48 @@ mod tests {
         assert_eq!(s.iter().map(|w| w.count_zeros()).sum::<u32>(), 17_576);
         assert_eq!(scope(128), vec![0, 0]);
     }
+
+    /// The code table refuses a row outside it as a missing entry and is
+    /// then unchanged: `insert` accepts `0..=len`, `remove` only `0..len`.
+    #[test]
+    fn code_table_refuses_rows_out_of_range() {
+        let mut rng = seeded(10);
+        let mut t = Codes {
+            entries: Vec::new(),
+            used: scope(ENTRY_CODES),
+        };
+        let e = t.entry(2, &mut rng).unwrap();
+        assert_eq!(t.remove(0), Err(Error::NoEntry));
+        assert_eq!(t.insert(1, e.clone()), Err(Error::NoEntry));
+        assert!(t.entries.is_empty());
+        assert_eq!(t.insert(0, e.clone()), Ok(()));
+        assert_eq!(t.insert(2, e.clone()), Err(Error::NoEntry));
+        assert_eq!(t.remove(1), Err(Error::NoEntry));
+        assert_eq!(t.entries, vec![e.clone()]);
+        assert_eq!(t.remove(0), Ok(e));
+        assert!(t.entries.is_empty());
+    }
+
+    /// `unset` refuses with `NoField`, and changes neither the body nor
+    /// the code table, when the table has no number for the field: a table
+    /// out of step with the body (never expected) fails closed instead of
+    /// panicking. With the table restored, the same `unset` succeeds.
+    #[test]
+    fn unset_refuses_a_field_without_a_number() {
+        let mut a = crate::secmem::SecureArena::new(crate::secmem::MIN_ARENA, true).expect("arena");
+        let s = a.slots().expect("slots");
+        let mut m = Model::with_random(s.vault_a, s.vault_b, Box::new(seeded(11))).expect("model");
+        m.add(b"a").unwrap();
+        m.set(b"a", b"k", b"v").unwrap();
+        let body = m.body().to_vec();
+        let good = m.codes.clone();
+        m.codes.entries[0].nums.clear();
+        let bad = m.codes.clone();
+        assert_eq!(m.unset(b"a", b"K"), Err(Error::NoField));
+        assert_eq!(m.body(), &body[..]);
+        assert_eq!(m.codes, bad);
+        m.codes = good;
+        assert_eq!(m.unset(b"a", b"K"), Ok(()));
+        assert_eq!(m.codes(b"a").map(|(_, n)| n.len()), Some(0));
+    }
 }
