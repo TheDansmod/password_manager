@@ -1231,13 +1231,13 @@ mod tests {
         let e = t.entry(2, &mut rng).unwrap();
         assert_eq!(t.remove(0), Err(Error::NoEntry));
         assert_eq!(t.insert(1, e.clone()), Err(Error::NoEntry));
-        assert!(t.entries.is_empty());
+        assert_eq!(t.entries, []);
         assert_eq!(t.insert(0, e.clone()), Ok(()));
         assert_eq!(t.insert(2, e.clone()), Err(Error::NoEntry));
         assert_eq!(t.remove(1), Err(Error::NoEntry));
         assert_eq!(t.entries, vec![e.clone()]);
         assert_eq!(t.remove(0), Ok(e));
-        assert!(t.entries.is_empty());
+        assert_eq!(t.entries, []);
     }
 
     /// `unset` refuses with `NoField`, and changes neither the body nor
