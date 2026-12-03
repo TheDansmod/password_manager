@@ -1,5 +1,5 @@
 //! End-to-end tests through a PTY (spec Section 14.7): T-E2E-1 to
-//! T-E2E-14, plus the binary-level halves of T-CRY-2, T-STORE-5, and
+//! T-E2E-18, plus the binary-level halves of T-CRY-2, T-STORE-5, and
 //! T-STORE-9.
 //!
 //! The captured screen holds the test's canary secrets, so no assertion
@@ -1254,7 +1254,7 @@ fn t_e2e_14_cp_and_cat_behave_like_copy_and_show() {
     assert!(!p.saw("Master password"));
     let mut p = home.spawn(&["help"]);
     assert!(through_pages(&mut p, "copy (cp) <name> <field>"));
-    assert!(through_pages(&mut p, HELP_END));
+    assert!(through_pages(&mut p, help_end()));
     assert_eq!(p.exit_code(), Some(0));
     assert!(p.saw("show (cat) <name>"));
 }
@@ -1263,8 +1263,10 @@ fn t_e2e_14_cp_and_cat_behave_like_copy_and_show() {
 
 /// The pager's prompt (Section 9.3, "Paging").
 const MORE: &str = "-- more (Enter: next page, q: stop) --";
-/// The end of `help`'s text: its global options line.
-const HELP_END: &str = "--no-color";
+/// The last line of `help`'s text, the manual (`src/help.txt`).
+fn help_end() -> &'static str {
+    pwv::cli::HELP.lines().last().expect("the manual has lines")
+}
 
 /// Waits for `end`, pressing Enter at every pager pause on the way.
 fn through_pages(p: &mut Pty, end: &str) -> bool {
@@ -1274,6 +1276,49 @@ fn through_pages(p: &mut Pty, end: &str) -> bool {
             found => return found.is_some(),
         }
     }
+}
+
+/// Presses Enter at every pause of a one-shot `help` up to its last line,
+/// then returns what it wrote from its first line to its last, without
+/// the pager's prompts and the echoed Enters, with LF line ends. Needs
+/// styling off (`TERM=dumb`, as `Home` sets). `None` if it did not arrive.
+fn paged_help(p: &mut Pty) -> Option<String> {
+    if !through_pages(p, help_end()) {
+        return None;
+    }
+    let first = pwv::cli::HELP.lines().next()?;
+    let tail = String::from_utf8(p.tail_after(&format!("{first}\r\n"))).ok()?;
+    let text = format!("{first}\n{tail}")
+        .replace(&format!("{MORE}\r\n"), "")
+        .replace("\r\n", "\n");
+    let end = text.rfind(help_end())? + help_end().len();
+    Some(text[..end].to_owned())
+}
+
+/// `None` if `got` is the manual (without its final line end), else the
+/// first line (from 1) where it differs: a check that prints no screen.
+fn help_differs(got: Option<&str>) -> Option<usize> {
+    let want = pwv::cli::HELP.trim_end();
+    let got = got?;
+    let same = got.lines().zip(want.lines()).take_while(|(a, b)| a == b);
+    (got != want).then(|| same.count() + 1)
+}
+
+/// The lines of the manual on the first page of a `rows` x `cols`
+/// terminal (Section 9.3, "Paging": `rows - 1` display rows), as the
+/// terminal receives them.
+fn first_help_page(rows: usize, cols: usize) -> String {
+    let mut used = 0;
+    let mut page = String::new();
+    for line in pwv::cli::HELP.lines() {
+        used += line.len().div_ceil(cols).max(1);
+        if used > rows - 1 {
+            break;
+        }
+        page.push_str(line);
+        page.push_str("\r\n");
+    }
+    page
 }
 
 /// `text` without the line a `memtest` build writes to standard error,
@@ -1487,17 +1532,16 @@ fn t_e2e_15_help_and_doctor_are_paged() {
     let mut p = home.spawn_sized(&["help"], 10, 40);
     let first = p.upto(MORE).expect("help pauses");
     let first = without_arena_report(&first);
-    assert!(first.starts_with("  init "), "help starts with init");
+    assert!(first == first_help_page(10, 40), "the first page");
     assert!(rows(first, 40) <= 9, "more than a page before the pause");
     p.send("q\n");
     assert_eq!(p.exit_code(), Some(0));
-    assert!(!p.saw(HELP_END), "written after q");
+    assert!(!p.saw(help_end()), "written after q");
     // Enter through every page: the whole text, then exit 0.
     let mut p = home.spawn_sized(&["help"], 10, 40);
-    for c in pwv::cli::COMMANDS.iter().filter(|c| !c.help.is_empty()) {
-        assert!(through_pages(&mut p, c.usage), "help lists every command");
-    }
-    assert!(through_pages(&mut p, HELP_END));
+    let got = paged_help(&mut p);
+    assert!(got.is_some(), "the manual did not arrive");
+    assert_eq!(help_differs(got.as_deref()), None, "the whole manual");
     assert_eq!(p.exit_code(), Some(0));
     // With styling: the prompt is dim, and erased once answered (the
     // line above the cursor, after the echoed Enter). `NO_COLOR` turns
@@ -1693,7 +1737,9 @@ fn t_e2e_16_codes_select_entries_and_fields_in_a_session() {
     p.send("help\n");
     assert!(through_pages(&mut p, "show (cat) -c <code>"));
     assert!(through_pages(&mut p, "copy (cp) -c <code>.<nn>"));
-    assert!(through_pages(&mut p, PROMPT));
+    // The manual's examples contain `pwv> `: the prompt follows its end.
+    assert!(through_pages(&mut p, help_end()));
+    assert!(p.expect(PROMPT));
     quit(p);
     let m = model(&home, PW);
     let names: Vec<&str> = m.iter().map(|e| e.0.as_str()).collect();
@@ -1869,6 +1915,10 @@ fn t_store_9_read_only_commands_never_write() {
     ] {
         p.send(line);
         p.send("\n");
+        // The manual's examples contain `pwv> `: the prompt follows its end.
+        if line == "help" {
+            assert!(through_pages(&mut p, help_end()), "the manual");
+        }
         assert!(through_pages(&mut p, PROMPT), "no prompt after {line}");
     }
     p.send("reveal site password\n");
@@ -1895,16 +1945,46 @@ fn t_store_9_read_only_commands_never_write() {
     assert_ne!(stat(&home), before);
 }
 
+// ------------------------------------------------------------ T-E2E-18
+
+/// T-E2E-18: `pwv help` without a vault prints the manual
+/// (`src/help.txt`) through the pager: on 24 x 80, the first page is its
+/// first 23 lines and it pauses once per further page; Enter at each
+/// pause brings the rest, and the whole output is the manual exactly. It
+/// exits 0, asks for no password, and creates no file. The manual holds
+/// none of the texts the tests wait for (the pager's prompt, the
+/// password prompt), and its last line once, so waiting for it is exact.
+#[test]
+fn t_e2e_18_help_without_a_vault_prints_the_manual_paged() {
+    let help = pwv::cli::HELP;
+    assert!(!help.contains(MORE) && !help.contains("Master password"));
+    assert_eq!(help.matches(help_end()).count(), 1, "the last line recurs");
+    let home = Home::new();
+    let before = listing(home.dir.path());
+    let mut p = home.spawn_sized(&["help"], 24, 80);
+    let first = p.upto(MORE).expect("help pauses");
+    assert!(without_arena_report(&first) == first_help_page(24, 80));
+    assert_eq!(first_help_page(24, 80).lines().count(), 23);
+    p.send("\n");
+    let got = paged_help(&mut p);
+    assert!(got.is_some(), "the manual did not arrive");
+    assert_eq!(help_differs(got.as_deref()), None, "the whole manual");
+    assert_eq!(p.exit_code(), Some(0));
+    // Each line fits one row of 80 columns (T-DOC-2): 23 per page.
+    assert_eq!(p.count(MORE), (help.lines().count() - 1) / 23, "pauses");
+    assert!(!p.saw("Master password"), "help asked for a password");
+    assert_eq!(listing(home.dir.path()), before, "help created a file");
+}
+
 // ------------------------------------------------------- other commands
 
 #[test]
 fn one_shot_commands_and_help() {
     let home = seeded();
     let mut p = home.spawn(&["help"]);
-    for c in pwv::cli::COMMANDS.iter().filter(|c| !c.help.is_empty()) {
-        assert!(through_pages(&mut p, c.usage), "help lists every command");
-    }
-    assert!(through_pages(&mut p, HELP_END));
+    let got = paged_help(&mut p);
+    assert!(got.is_some(), "the manual did not arrive");
+    assert_eq!(help_differs(got.as_deref()), None, "the whole manual");
     assert_eq!(p.exit_code(), Some(0));
     assert!(!p.saw("Master password"), "help needs no vault");
     let mut p = home.spawn(&["show", "site"]);

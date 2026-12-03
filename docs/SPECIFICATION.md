@@ -158,6 +158,7 @@ pwv/
         crypto.rs gen.rs store.rs secmem.rs alloc.rs sys.rs
         wordlist.txt   (205,690-word list, MIT licence, embedded with include_str!)
         wordlist.LICENSE   (its licence; shipped with every release binary)
+        help.txt   (the manual that `help` prints, embedded with include_str!)
   tests/   integration, PTY end-to-end, memory-canary, crash-consistency
   tests/vectors/   golden vault files, KAT vectors
   fuzz/    cargo-fuzz targets and seed corpora
@@ -504,6 +505,8 @@ Read-only commands (`ls`, `show`, `reveal`, `copy`, `gen` without storing) never
 | `--allow-foreign-fs` | off | Permit NTFS, FAT, or exFAT vault locations (Section 8.2) |
 | `--no-color` (or `NO_COLOR`) | off | Disable ANSI styling |
 
+The global flags precede the command. `cli::GLOBAL_FLAGS` lists them, with whether each takes a value and its environment variable; the parser accepts exactly these, and T-DOC-2 checks that the manual documents each.
+
 ### 9.2 Commands
 
 | Command | Effect | Writes | Safeguards |
@@ -523,7 +526,8 @@ Read-only commands (`ls`, `show`, `reveal`, `copy`, `gen` without storing) never
 | `passwd [--kdf-memory] [--kdf-time] [--purge-backups]` | Change the master password; rotate salt and DEK (Section 6.3) | Yes | KDF parameters checked before any prompt; current password re-entered; new password twice; strength policy (E3). The backups still open with the old password: a notice says so, and `--purge-backups` deletes them after the durable save |
 | `import --from-stdin [--on-conflict abort or suffix]` | Merge a canonical body read from the stdin pipe (Section 12) | Yes | stdin must be a pipe; the strict parser validates; default `abort` on name conflict |
 | `doctor` | Report the security posture of the environment (Section 9.4) | No | Read-only |
-| `help`, `quit` (alias `exit`, `lock`) | Help; wipe and exit | No | — |
+| `help` | Print the manual, `src/help.txt` (Section 15.4), through the pager | No | Needs no vault and no master password |
+| `quit` (alias `exit`, `lock`) | Wipe and exit | No | — |
 
 The `gen` options `--len`, `--classes`, `--symbols`, `--no-ambiguous`, `--words`, and `--sep` are specified in Section 10.
 
@@ -821,6 +825,7 @@ The test suite is the specification's enforcement mechanism. Fourteen families o
 | T-E2E-15 | The pager, on a PTY of 10 rows × 40 columns: (a) `ls` of 30 entries; (b) a name wrapping over 3 rows; (c) output of exactly 9 rows; (d) the idle timeout during the pause (X11); (e) SIGINT during the pause; (f) a resize to 20 rows; (g) `help` and `doctor`, one-shot and in a session; (h) an over-long answer and one that is not UTF-8 at the pause, during `ls <pattern>`. Also the row accounting and width (pure), `show`, and the clipboard deadline passing during the pause (X11) | (a) pauses after 9 display rows, Enter shows the next page, `q` stops and the next `pwv>` prompt appears; (b) counts 3 rows; (c) never prompts; (d) exits with code 0 and a cleared clipboard; (e) returns to `pwv>`; (f) pages at 19; (g) paged, `q` exits 0; (h) nothing of the answer runs, a rejected answer is asked again, and the pattern in `Input` keeps filtering; the clipboard is cleared and the pause goes on |
 | T-E2E-16 | Session codes, in a session: `ls`, `show`, `show -c` (and `cat -c`, in upper case), `reveal -c`, `set -c` in both forms, `unset -c`, `mv -c`, `mvfield -c`, `rm -c`, `copy -c` and `cp -c` (X11); malformed selectors, a selector of the wrong kind, unknown codes and numbers; `show abc` and `show -- -c`; `help`. Also the grammar (pure): which commands take `-c`, its arity, `--`, and the selector forms | `ls` shows `<code>  <name>`; `add` names the code it assigned; each `-c` form acts on the entry or field the code selects, as the name form would; `mv` keeps the code and `mvfield` the number; `rm -c` still needs the exact name, and afterwards the code is unknown; the fixed messages, without echoing the token; without `-c`, arguments are names |
 | T-E2E-17 | One-shot `-c` for every command that has it; one-shot `ls`, `show`, and `show -- -c` | Exit code 1 with the session-only message before any password prompt; `ls` and `show` print no codes; after `--`, `-c` is a name |
+| T-E2E-18 | `pwv help` without a vault, on 24 × 80, Enter at every pause | The first page is the manual's first 23 lines, and it pauses once per further page; the output is `src/help.txt` exactly; exit code 0, no password prompt, no file created |
 
 ### 14.8 Clipboard (X11 via Xvfb in CI)
 
@@ -940,6 +945,7 @@ It uploads HTML, LCOV, and JSON reports as artefacts, kept for 30 days. Coverage
 | ID | Test | Pass criterion |
 | --- | --- | --- |
 | T-DOC-1 | Scan of every file in the repository, except `.git`, build output (`target`), and Python bytecode caches | No file names the decision log that `CHANGELOG.md`, `EXCEPTIONS.md`, and this document replaced, in any spelling; `CHANGELOG.md` has an `[Unreleased]` section or one for the current version; the stale top-level copies of `DEVELOPMENT.md`, `FORMAT.md`, and `THREAT_MODEL.md` do not exist |
+| T-DOC-2 | The manual `src/help.txt` against `COMMANDS` and `GLOBAL_FLAGS` | Every line is printable ASCII of at most 78 columns, without trailing spaces; the sections of Section 15.4 are present, in order, and are the only lines that are not indented. Under COMMANDS, the entries are headed by exactly the usage lines of `COMMANDS`, in table order, so every command and alias is named; under COMMAND OPTIONS, the entry headings name every command option and `-c`; under GLOBAL OPTIONS, every global option and environment variable. Every line that starts, after its indentation, with `pwv> ` parses with `parse_command` after `tokenize`, is not `init` or `import`, and a `-c` selector has the form its command needs; every line `$ pwv …` or `$ … \| pwv …` is global options from `GLOBAL_FLAGS` with their values, then nothing or a command that parses and has no `-c`. Option values are valid (generator policy, KDF parameters, `--on-conflict`). Under COMMANDS, every command has an example, and a command with a `-c` form has one with a name and one with a code |
 
 ## 15. Engineering practices, tooling, CI
 
@@ -964,7 +970,7 @@ The build is pinned, locked, and reproducible, and CI runs every gate of Section
 - One `enum Error` per module, each variant with a fixed `message()` (no `Display`, so no error text is ever formatted from content). `cli` maps each variant to an exit code and its message. No `anyhow` or `thiserror` is needed.
 - Types that can reach vault content (the parser's entry and field views, the body writer) implement no `Debug`.
 - No `unwrap` or `expect` outside tests. Arithmetic on lengths uses `checked_*`. Integer casts use `try_from`.
-- Commands are table-driven: one `const COMMANDS: &[CommandSpec]` holds the name, argument arity, handler, and help text. Help output and the parser derive from that table, so they cannot drift apart.
+- Commands are table-driven: one `const COMMANDS: &[CommandSpec]` holds the names, usage line, argument arity, options, and handler, and the command parser derives from it; the global-option parser derives from `const GLOBAL_FLAGS`. `help` prints the hand-written manual `src/help.txt` (Section 15.4), and T-DOC-2 checks it against both tables, so they cannot drift apart.
 - Every public function has a doc comment stating its preconditions and, where relevant, its secret-handling contract ("borrows the DEK; never copies it").
 
 ### 15.3 CI jobs (GitHub Actions; runners pinned to `ubuntu-26.04`, x86\_64; an aarch64 runner nightly)
@@ -1006,6 +1012,7 @@ The build is pinned, locked, and reproducible, and CI runs every gate of Section
 | `docs/DEVELOPMENT.md` | Every check, the CI workflows, and the release procedure |
 | `docs/EXCEPTIONS.md` | The standing exceptions, in their current state: surviving mutants, coverage exceptions, heap copies (rule 5), dependency exceptions (rule 3) |
 | `CHANGELOG.md` | User-visible changes per version, in Keep a Changelog form: an `[Unreleased]` section, then one per published release |
+| `src/help.txt` | The manual that `help` prints through the pager, close to a man page, in lines of at most 78 columns. Its sections, in order: NAME, SUMMARY (what pwv is, and what it protects against and what it does not, pointing to `docs/THREAT_MODEL.md`); FIRST STEPS (`doctor`, `init`, a session, an annotated example session with codes); SESSION OR ONE-SHOT (when to use which, the process list and shell history, why codes are session-only, the idle lock); ENTRIES, FIELDS, AND CODES (values never shown except by `reveal`, the codes, the quoting rules); COMMANDS (each usage line, what the command does, its confirmations, and examples: two where `-c` applies); COMMAND OPTIONS and GLOBAL OPTIONS (each with its range or values, default, and implications); FILES; CLIPBOARD; EXIT CODES; SEE ALSO. Every statement must be true of the code; T-DOC-2 checks its form and examples |
 | `SECURITY.md` | How to report vulnerabilities; supported versions |
 
 ### 15.5 Review checklist (attach to every pull request)

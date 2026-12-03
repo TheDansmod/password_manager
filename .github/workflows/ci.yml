@@ -164,12 +164,12 @@ jobs:
         run: sh scripts/ci_guard.sh cargo test --locked --features testkdf 2>&1 | tee logs/testkdf.txt
       - name: Debug, memtest + testkdf (T-MEM-7 zero-before-munmap on a locked region)
         run: sh scripts/ci_guard.sh cargo test --locked --features memtest,testkdf 2>&1 | tee logs/memtest-testkdf.txt
-      - name: M1-M3, T-COV-3, T-FMT-5 and T-DOC-1 gate by name, from the logs above (scripts/test_ids.py)
+      - name: M1-M3, T-COV-3, T-FMT-5, T-DOC-1 and T-DOC-2 gate by name, from the logs above (scripts/test_ids.py)
         # Every named test of these IDs must have an `ok` line in the five
         # configurations' logs and no `FAILED` line.
         run: >-
           python3 -I scripts/test_ids.py --require
-          T-KAT-1,T-KAT-2,T-COMPAT-1,T-FMT-1,T-FMT-2,T-FMT-3,T-FMT-4,T-FMT-5,T-CRY-1,T-CRY-2,T-CRY-3,T-CRY-4,T-CRY-5,T-CRY-6,T-MEM-1,T-MEM-2,T-MEM-3,T-MEM-5,T-MEM-6,T-MEM-7,T-FUZZ-3,T-ENG-2,T-ENG-3,T-ENG-4,T-COV-3,T-DOC-1
+          T-KAT-1,T-KAT-2,T-COMPAT-1,T-FMT-1,T-FMT-2,T-FMT-3,T-FMT-4,T-FMT-5,T-CRY-1,T-CRY-2,T-CRY-3,T-CRY-4,T-CRY-5,T-CRY-6,T-MEM-1,T-MEM-2,T-MEM-3,T-MEM-5,T-MEM-6,T-MEM-7,T-FUZZ-3,T-ENG-2,T-ENG-3,T-ENG-4,T-COV-3,T-DOC-1,T-DOC-2
           --logs logs/*.txt
       - name: M4 gate by name (T-STORE-1 .. T-STORE-7, T-STORE-9; one line each in the log)
         # The steps above already run these in every configuration; this
@@ -360,6 +360,7 @@ jobs:
               t_e2e_16_codes_select_entries_and_fields_in_a_session \
               t_e2e_16_code_option_grammar t_e2e_16_selectors \
               t_e2e_17_codes_are_session_only \
+              t_e2e_18_help_without_a_vault_prints_the_manual_paged \
               t_cry_2_wrong_password_and_damage_look_the_same \
               t_store_5_rollback_warning_no_exits_3_yes_continues \
               t_store_9_read_only_commands_never_write \

@@ -208,14 +208,15 @@ pub fn tokenize(buf: &mut [u8]) -> Result<Args, &'static str> {
 /// A command handler: runs against the session context.
 type Handler = fn(&mut Session<'_>, &Cmd) -> Result<(), Fail>;
 
-/// One row of the command table (Section 15.2): the parser and the help
-/// text both derive from it.
+/// One row of the command table (Section 15.2): the parser derives from
+/// it, and T-DOC-2 checks the manual ([`HELP`]) against it.
 pub struct CommandSpec {
     /// The command name, then its aliases.
     pub names: &'static [&'static str],
-    /// Argument synopsis for the help text.
+    /// Argument synopsis; the manual has it under COMMANDS.
     pub usage: &'static str,
-    /// One-line description.
+    /// One-line description; empty for the test-only commands, which the
+    /// manual does not list.
     pub help: &'static str,
     /// Least and greatest number of positional arguments.
     pub arity: (usize, usize),
@@ -233,7 +234,7 @@ pub struct CommandSpec {
 pub struct CodeForm {
     /// Least and greatest number of positional arguments with `-c`.
     pub arity: (usize, usize),
-    /// Argument synopsis for the help text.
+    /// Argument synopsis; the manual has it under COMMANDS.
     pub usage: &'static str,
 }
 
@@ -865,8 +866,24 @@ struct Options {
 /// copies").
 pub const DEFAULT_CLIP_TIMEOUT: u64 = 10;
 
-/// Parses the global flags that precede the command. Returns the options
-/// and the index of the first command argument.
+/// The global options (Section 9.1), which precede the command: each
+/// option, whether it takes a value, and the environment variable with
+/// the same effect, if any. The parser accepts exactly these, and T-DOC-2
+/// checks that the manual ([`HELP`]) documents each.
+pub const GLOBAL_FLAGS: &[(&str, bool, Option<&str>)] = &[
+    ("--vault", true, Some("PWV_VAULT")),
+    ("--idle-timeout", true, None),
+    ("--clip-timeout", true, None),
+    ("--arena-size", true, None),
+    ("--allow-unlocked-memory", false, None),
+    ("--require-locked-kdf", false, None),
+    ("--allow-foreign-fs", false, None),
+    ("--no-color", false, Some("NO_COLOR")),
+];
+
+/// Parses the global flags that precede the command, as listed in
+/// [`GLOBAL_FLAGS`]. Returns the options and the index of the first
+/// command argument.
 fn globals(argv: &[OsString]) -> Result<(Options, usize), String> {
     let mut o = Options {
         vault: None,
@@ -884,6 +901,11 @@ fn globals(argv: &[OsString]) -> Result<(Options, usize), String> {
         .and_then(|a| a.to_str())
         .filter(|a| a.starts_with("--"))
     {
+        let unknown = || format!("unknown option {flag}; see `pwv help`");
+        let &(_, takes_value, _) = GLOBAL_FLAGS
+            .iter()
+            .find(|f| f.0 == flag)
+            .ok_or_else(unknown)?;
         let value = argv.get(i + 1);
         let ranged = |lo: usize, hi: usize| {
             value
@@ -891,22 +913,19 @@ fn globals(argv: &[OsString]) -> Result<(Options, usize), String> {
                 .filter(|n| (lo..=hi).contains(n))
                 .ok_or(format!("{flag} needs a number from {lo} to {hi}"))
         };
-        i += 2;
+        i += if takes_value { 2 } else { 1 };
         match flag {
             "--vault" => o.vault = Some(value.ok_or("--vault needs a path")?.clone()),
             "--idle-timeout" => o.idle = ranged(30, 3600)? as u64,
             "--clip-timeout" => o.clip = ranged(5, 300)? as u64,
             "--arena-size" => o.arena = ranged(256, 6144)?,
-            _ => {
-                i -= 1;
-                match flag {
-                    "--allow-unlocked-memory" => o.allow_unlocked = true,
-                    "--require-locked-kdf" => o.require_locked_kdf = true,
-                    "--allow-foreign-fs" => o.allow_foreign_fs = true,
-                    "--no-color" => o.no_color = true,
-                    _ => return Err(format!("unknown option {flag}; see `pwv help`")),
-                }
-            }
+            "--allow-unlocked-memory" => o.allow_unlocked = true,
+            "--require-locked-kdf" => o.require_locked_kdf = true,
+            "--allow-foreign-fs" => o.allow_foreign_fs = true,
+            "--no-color" => o.no_color = true,
+            // A table row without an arm: refused, never ignored (the
+            // unit test `global_flags_table_drives_the_parser` fails).
+            _ => return Err(unknown()),
         }
     }
     Ok((o, i))
@@ -2004,26 +2023,18 @@ fn cmd_doctor(ses: &mut Session<'_>, _: &Cmd) -> Result<(), Fail> {
     }
 }
 
+/// The manual that `help` prints (Section 9.2): `src/help.txt`, fixed
+/// program text of lines of at most 78 columns. T-DOC-2 checks it against
+/// [`COMMANDS`] and [`GLOBAL_FLAGS`], and that its examples parse.
+pub const HELP: &str = include_str!("help.txt");
+
 fn cmd_help(ses: &mut Session<'_>, _: &Cmd) -> Result<(), Fail> {
     let (mut out, ..) = ses.pager();
-    for cmd in COMMANDS.iter().filter(|cmd| !cmd.help.is_empty()) {
-        let coded = cmd.codes.as_ref().map(|f| format!("  {}", f.usage));
-        let lines = [
-            Some(format!("  {}", cmd.usage)),
-            coded,
-            Some(format!("      {}", cmd.help)),
-        ];
-        for line in lines.iter().flatten() {
-            if !out.text(line)? {
-                return Ok(());
-            }
+    for line in HELP.lines() {
+        if !out.text(line)? {
+            break; // stopped by the user: success (Section 9.3)
         }
     }
-    out.text(
-        "Global options: --vault <path>, --idle-timeout <s>, --clip-timeout <s>, \
-         --arena-size <KiB>, --allow-unlocked-memory, --require-locked-kdf, \
-         --allow-foreign-fs, --no-color",
-    )?;
     Ok(())
 }
 
@@ -2102,9 +2113,9 @@ const fn row(
     }
 }
 
-/// The command table (Section 9.2): the parser and `help` derive from it.
-/// One row per command: names, usage, help, arity, options, needs the
-/// vault, handler.
+/// The command table (Section 9.2): the parser derives from it, and
+/// T-DOC-2 checks the manual against it. One row per command: names,
+/// usage, one-line description, arity, options, needs the vault, handler.
 #[rustfmt::skip]
 pub const COMMANDS: &[CommandSpec] = &[
     row(&["init"], "init [--kdf-memory MiB] [--kdf-time t] [--accept-weak-password]", "create a vault", (0, 0), KEY_FLAGS, false, cmd_init),
@@ -2130,7 +2141,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     row(&["passwd"], "passwd [--kdf-memory MiB] [--kdf-time t] [--accept-weak-password] [--purge-backups]", "change the master password; --purge-backups deletes the backups, which the old one opens", (0, 0), PASSWD_FLAGS, true, cmd_passwd),
     row(&["import"], "import --from-stdin [--on-conflict abort|suffix]", "merge a canonical body from a pipe", (0, 0), &[("--from-stdin", false), ("--on-conflict", true)], false, cmd_import),
     row(&["doctor"], "doctor", "report the security posture of the environment", (0, 0), &[], false, cmd_doctor),
-    row(&["help"], "help", "show this list", (0, 0), &[], false, cmd_help),
+    row(&["help"], "help", "show the manual", (0, 0), &[], false, cmd_help),
     row(&["quit", "exit", "lock"], "quit (exit, lock)", "wipe and exit", (0, 0), &[], false, cmd_quit),
     #[cfg(feature = "memtest")]
     row(&["__pause"], "__pause", "", (0, 0), &[], false, cmd_pause),
@@ -2259,5 +2270,62 @@ fn session(
             s.report(&f);
             f.code
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    /// Each option of `o`, rendered for comparison.
+    fn fields(o: &Options) -> [String; 8] {
+        [
+            format!("{:?}", o.vault),
+            o.idle.to_string(),
+            o.clip.to_string(),
+            o.arena.to_string(),
+            o.allow_unlocked.to_string(),
+            o.require_locked_kdf.to_string(),
+            o.allow_foreign_fs.to_string(),
+            o.no_color.to_string(),
+        ]
+    }
+
+    /// The global flag table drives the parser (T-DOC-2 relies on it):
+    /// every row is accepted, sets one option of its own, which no other
+    /// row sets, and is followed by a value exactly when the table says so
+    /// and the option takes the value; any other `--` token is refused.
+    /// 299 is in every range and no default.
+    #[test]
+    fn global_flags_table_drives_the_parser() {
+        let base = fields(&globals(&[]).expect("no options").0);
+        let mut set = Vec::new();
+        for &(flag, takes_value, _) in GLOBAL_FLAGS {
+            let (o, next) = globals(&argv(&[flag, "299", "ls"])).expect(flag);
+            assert_eq!(next, if takes_value { 2 } else { 1 }, "{flag}");
+            let now = fields(&o);
+            let changed: Vec<usize> = (0..8).filter(|&k| now[k] != base[k]).collect();
+            assert_eq!(changed.len(), 1, "{flag} sets one option");
+            assert!(!set.contains(&changed[0]), "{flag} sets another's option");
+            // It takes a value exactly when it sets its option to that value.
+            assert_eq!(now[changed[0]].contains("299"), takes_value, "{flag}");
+            set.push(changed[0]);
+        }
+        assert_eq!(set.len(), 8, "an option without a flag");
+        for bad in ["--", "--vaults", "--no-colour", "--help", "--c"] {
+            let err = globals(&argv(&[bad, "ls"])).err();
+            assert_eq!(err, Some(format!("unknown option {bad}; see `pwv help`")));
+        }
+        // The variable named for --vault is the one `store` reads.
+        let (_, _, var) = GLOBAL_FLAGS[0];
+        assert_eq!(GLOBAL_FLAGS[0].0, "--vault");
+        let var = var.expect("--vault has a variable");
+        let env = |k: &str| (k == var || k == "HOME").then(|| OsString::from("/v"));
+        let paths = Paths::resolve(None, &env).expect("resolves");
+        assert_eq!(paths.vault, std::path::PathBuf::from("/v"));
     }
 }
