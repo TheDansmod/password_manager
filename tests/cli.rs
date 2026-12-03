@@ -1,5 +1,6 @@
 //! Pure parts of `cli` and `term` (M7): the tokenizer, the command and
-//! option parsers, display sanitisation, `ls` matching, the master-password strength estimate, `doctor`'s checks, and
+//! option parsers, display sanitisation, the pager's row accounting, `ls`
+//! matching, the master-password strength estimate, `doctor`'s checks, and
 //! the exit codes. Also the seed corpora of T-FUZZ-4 and T-FUZZ-5, and the
 //! truncation tests the Section 15.5 checklist asks for.
 //!
@@ -8,11 +9,13 @@
 use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 use pwv::cli::{
-    Args, COMMANDS, Facts, MAX_ARGS, MIN_PASSWORD_BITS, Status, Swap, contains_ci, doctor_report,
-    gen_exit_code, gen_policy, parse_command, strength_bits, swap_kind, tokenize, weakness,
+    Args, BAD_SELECTOR, COMMANDS, Facts, MAX_ARGS, MIN_PASSWORD_BITS, SESSION_ONLY, Status, Swap,
+    contains_ci, doctor_report, gen_exit_code, gen_policy, parse_command, parse_selector,
+    strength_bits, swap_kind, tokenize, weakness,
 };
 use pwv::r#gen::{self, Policy};
-use pwv::term::{is_unsafe, sanitize};
+use pwv::term::{Pages, is_unsafe, sanitize, width};
+use pwv::vault::{Code, Num};
 
 #[global_allocator]
 static GLOBAL: pwv::alloc::ZeroizingAlloc = pwv::alloc::ZeroizingAlloc::new(true);
@@ -381,6 +384,147 @@ fn command_parser_options_anywhere_and_double_dash() {
     // An option value may look like an option.
     let (.., buf, cmd) = parse("gen --symbols --!").expect("valid");
     assert_eq!(cmd.opt(&buf, "--symbols"), Some(&b"--!"[..]));
+}
+
+// ------------------------------------------------------- session codes
+
+/// T-E2E-16 (grammar): exactly `show`, `reveal`, `copy`, `set`, `unset`,
+/// `mv`, `mvfield`, and `rm` declare `-c`, with their own number of
+/// arguments; `-c` is an option anywhere before `--`, once; after `--`,
+/// and for every other command, it is an ordinary argument, as is every
+/// other token starting with a single `-`.
+#[test]
+fn t_e2e_16_code_option_grammar() {
+    let coded: Vec<(&str, (usize, usize))> = COMMANDS
+        .iter()
+        .filter_map(|c| c.codes.as_ref().map(|f| (c.names[0], f.arity)))
+        .collect();
+    assert_eq!(
+        coded,
+        [
+            ("show", (1, 1)),
+            ("reveal", (1, 1)),
+            ("copy", (1, 1)),
+            ("set", (1, 2)),
+            ("unset", (1, 1)),
+            ("mv", (2, 2)),
+            ("mvfield", (2, 2)),
+            ("rm", (1, 1)),
+        ]
+    );
+    for c in COMMANDS {
+        if let Some(f) = &c.codes {
+            let head = c.usage.split(" <").next().expect("head");
+            assert!(
+                f.usage.starts_with(&format!("{head} -c <code>")),
+                "{}",
+                c.names[0]
+            );
+        }
+    }
+    let coded_pos = |line: &str| parse(line).map(|p| (p.3.coded(), p.1));
+    let v = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    for (line, want) in [
+        ("show -c abc", Ok((true, v(&["abc"])))),
+        ("cat -c abc", Ok((true, v(&["abc"])))),
+        ("show abc -c", Ok((true, v(&["abc"])))),
+        ("copy -c abc.12", Ok((true, v(&["abc.12"])))),
+        ("cp abc.12 -c", Ok((true, v(&["abc.12"])))),
+        ("reveal -c abc.12", Ok((true, v(&["abc.12"])))),
+        ("set -c abc.12", Ok((true, v(&["abc.12"])))),
+        ("set -c abc note", Ok((true, v(&["abc", "note"])))),
+        ("unset -c abc.12", Ok((true, v(&["abc.12"])))),
+        ("mv -c abc new", Ok((true, v(&["abc", "new"])))),
+        ("mvfield -c abc.12 new", Ok((true, v(&["abc.12", "new"])))),
+        ("rm -c abc", Ok((true, v(&["abc"])))),
+        // Without `-c`, arguments are names, whatever they look like.
+        ("show abc", Ok((false, v(&["abc"])))),
+        (
+            "copy abc.12 password",
+            Ok((false, v(&["abc.12", "password"]))),
+        ),
+        // After `--`, `-c` is an argument.
+        ("show -- -c", Ok((false, v(&["-c"])))),
+        ("show -c -- -c", Ok((true, v(&["-c"])))),
+        // Other single-dash tokens, and commands without `-c`.
+        ("show -x", Ok((false, v(&["-x"])))),
+        ("show -C", Ok((false, v(&["-C"])))),
+        ("ls -c", Ok((false, v(&["-c"])))),
+        ("add -c", Ok((false, v(&["-c"])))),
+        ("gen -c", Err("too many arguments")),
+        ("help -c", Err("too many arguments")),
+        ("show -C abc", Err("too many arguments")),
+        ("show --c abc", Err("unknown option for this command")),
+        // Once only, and the `-c` arity.
+        ("show -c -c abc", Err("an option was given twice")),
+        ("show -c", Err("missing argument")),
+        ("copy -c", Err("missing argument")),
+        ("copy -c abc.12 password", Err("too many arguments")),
+        ("copy abc.12", Err("missing argument")),
+        ("set -c", Err("missing argument")),
+        ("set -c abc note extra", Err("too many arguments")),
+        ("mv -c abc", Err("missing argument")),
+        ("mvfield -c abc.12", Err("missing argument")),
+        ("mvfield -c abc.12 a b", Err("too many arguments")),
+        ("rm -c abc def", Err("too many arguments")),
+    ] {
+        assert_eq!(coded_pos(line), want, "{line}");
+    }
+    // `-c` with other options.
+    let (.., buf, cmd) = parse("set -c abc.12 --gen --len 20").expect("valid");
+    assert!(cmd.coded() && cmd.has("--gen"));
+    assert_eq!(cmd.opt(&buf, "--len"), Some(&b"20"[..]));
+    // Fixed messages that never contain the token.
+    for m in [BAD_SELECTOR, SESSION_ONLY] {
+        assert!(m.bytes().all(|b| (b' '..=b'~').contains(&b)));
+    }
+    assert_eq!(
+        BAD_SELECTOR,
+        "expected a code such as abc, or abc.12 for a field"
+    );
+    assert_eq!(
+        SESSION_ONLY,
+        "codes exist only inside a session: run pwv, then the command"
+    );
+}
+
+/// T-E2E-16 (selector): three letters in either case, optionally a dot
+/// and exactly two digits; nothing else.
+#[test]
+fn t_e2e_16_selectors() {
+    let code = |s: &[u8]| Code::parse(s).expect("code");
+    let num = |s: &[u8]| Num::parse(s).expect("num");
+    for (text, want) in [
+        (&b"abc"[..], Some((code(b"abc"), None))),
+        (b"ABC", Some((code(b"abc"), None))),
+        (b"zZz", Some((code(b"zzz"), None))),
+        (b"abc.07", Some((code(b"abc"), Some(num(b"07"))))),
+        (b"QwE.99", Some((code(b"qwe"), Some(num(b"99"))))),
+        (b"aaa.00", Some((code(b"aaa"), Some(num(b"00"))))),
+    ] {
+        assert_eq!(parse_selector(text), want, "{text:?}");
+    }
+    for bad in [
+        &b""[..],
+        b"ab",
+        b"abcd",
+        b"a1c",
+        b"abc.",
+        b"abc.1",
+        b"abc.123",
+        b"abc.1a",
+        b"abc-12",
+        b"abc.12.",
+        b".12",
+        b" abc",
+        b"abc ",
+        b"abc..12",
+        b"-c",
+        b"\xc3\xa9bc",
+        b"abc.\xd9\xa1\xd9\xa2",
+    ] {
+        assert_eq!(parse_selector(bad), None, "{bad:?}");
+    }
 }
 
 /// Buffers that `policy` leaks for a `'static` lifetime, kept reachable so
@@ -961,6 +1105,112 @@ fn sanitize_properties_and_truncation() {
     }
 }
 
+// ---------------------------------------------------------------- pager
+
+/// Feeds lines of the given widths to `pages`; returns the indices of the
+/// lines before which the pager pauses.
+fn pauses(pages: &mut Pages, widths: &[usize]) -> Vec<usize> {
+    let mut at = Vec::new();
+    for (i, w) in widths.iter().enumerate() {
+        if pages.add(*w) {
+            at.push(i);
+        }
+    }
+    at
+}
+
+/// T-E2E-15, the accounting under the PTY scenarios: a page holds
+/// `rows - 1` display rows, a line takes `max(1, ceil(w / cols))` of them,
+/// and the pause comes only before a line that does not fit.
+#[test]
+fn t_e2e_15_page_accounting() {
+    // (a) 30 one-row lines at 10 x 40: pauses before lines 10, 19, 28.
+    let mut p = Pages::new(Some((10, 40)));
+    assert_eq!(pauses(&mut p, &[3; 30]), [9, 18, 27]);
+    // (c) Nine rows fill the page and never pause.
+    let mut p = Pages::new(Some((10, 40)));
+    assert_eq!(pauses(&mut p, &[40; 9]), Vec::<usize>::new());
+    assert!(p.add(0), "a tenth line, even an empty one, pauses");
+    // Rows per line: 0 and 1..=40 columns take one row, 41 two, 81..=120
+    // three. (b) A three-row line and six more fill a page of nine.
+    for (w, rows) in [(0, 1), (1, 1), (40, 1), (41, 2), (80, 2), (81, 3), (120, 3)] {
+        let mut p = Pages::new(Some((10, 40)));
+        let fill = 9 - rows;
+        let mut widths = vec![w];
+        widths.extend(std::iter::repeat_n(1, fill));
+        assert_eq!(pauses(&mut p, &widths), Vec::<usize>::new(), "{w} columns");
+        assert!(p.add(1), "{w} columns take {rows} rows");
+    }
+    let mut p = Pages::new(Some((10, 40)));
+    assert_eq!(pauses(&mut p, &[100, 1, 1, 1, 1, 1, 1, 1]), [7]);
+    // A line that does not fit the rest of a page starts the next one;
+    // its rows count there.
+    let mut p = Pages::new(Some((10, 40)));
+    assert_eq!(
+        pauses(&mut p, &[1, 1, 1, 1, 1, 1, 1, 120, 1, 1, 1, 1, 1, 1, 1]),
+        [7, 14]
+    );
+    // A line taller than a page is written whole at the top of a page,
+    // and the next line pauses.
+    let mut p = Pages::new(Some((10, 40)));
+    assert_eq!(pauses(&mut p, &[1000, 1, 1000, 1000]), [1, 2, 3]);
+    // (f) 20 rows: pages of 19.
+    let mut p = Pages::new(Some((20, 40)));
+    assert_eq!(pauses(&mut p, &[3; 30]), [19]);
+    // Unknown size, or zero rows or columns: 24 x 80.
+    for size in [None, Some((0, 40)), Some((10, 0)), Some((0, 0))] {
+        let mut p = Pages::new(size);
+        assert_eq!(pauses(&mut p, &[80; 50]), [23, 46], "{size:?}");
+        let mut p = Pages::new(size);
+        assert_eq!(pauses(&mut p, &[81; 12]), [11], "{size:?}: 80 columns");
+    }
+    // One row: one line per page.
+    let mut p = Pages::new(Some((1, 40)));
+    assert_eq!(pauses(&mut p, &[1; 4]), [1, 2, 3]);
+    let mut p = Pages::new(Some((2, 40)));
+    assert_eq!(pauses(&mut p, &[1; 4]), [1, 2, 3]);
+    // Extremes do not overflow.
+    let mut p = Pages::new(Some((u16::MAX, u16::MAX)));
+    assert!(!p.add(usize::MAX));
+    assert!(p.add(usize::MAX));
+}
+
+/// The width the pager counts is the number of characters
+/// `write_sanitized` emits: every escape by its length, every other
+/// character as one column.
+#[test]
+fn t_e2e_15_width_is_the_sanitized_character_count() {
+    for (input, want) in [
+        (&b""[..], 0),
+        (b"abc", 3),
+        ("caf\u{e9} \u{65e5}\u{1f600}".as_bytes(), 7),
+        (b"\x1b", 4),
+        ("ev\u{202e}il".as_bytes(), 12),
+        (b"ok\xff", 6),
+        (b"\xf0\x9f\x98", 12),
+        (b"a\nb", 6),
+    ] {
+        assert_eq!(width(input), want, "{input:?}");
+        assert_eq!(width(input), clean(input).chars().count(), "{input:?}");
+    }
+    let mut runner = TestRunner::new(cases(2000, 16));
+    runner
+        .run(&proptest::collection::vec(any::<u8>(), 0..300), |bytes| {
+            prop_assert_eq!(width(&bytes), clean(&bytes).chars().count());
+            Ok(())
+        })
+        .expect("arbitrary bytes");
+    runner
+        .run(&"\\PC{0,60}", |text| {
+            prop_assert_eq!(
+                width(text.as_bytes()),
+                clean(text.as_bytes()).chars().count()
+            );
+            Ok(())
+        })
+        .expect("arbitrary text");
+}
+
 // ---------------------------------------------------------- fuzz corpus
 
 /// Seed inputs for T-FUZZ-4 and T-FUZZ-5 (Section 14.10: corpus committed).
@@ -1008,6 +1258,11 @@ fn corpus_seeds() -> Vec<(&'static str, &'static str, Vec<u8>)> {
             line("correct horse Battery9 staple qwerty 12345"),
         ),
         ("fuzz_tokenizer", "seed-bad", line("reveal \"open \\x")),
+        (
+            "fuzz_tokenizer",
+            "seed-codes",
+            line("set -c AbC.07 --gen -- -c x.12"),
+        ),
         ("fuzz_sanitize", "seed-empty", line("")),
         (
             "fuzz_sanitize",

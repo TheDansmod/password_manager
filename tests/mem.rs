@@ -36,6 +36,8 @@ mod scan {
     /// C5: typed (hidden, twice, like every value) in `set` of a `note`.
     const C5: &str = "CANARY-mem-C5-note-3Hd";
     const PROMPT: &str = "pwv> ";
+    /// The pager's prompt (Section 9.3, "Paging").
+    const MORE: &str = "-- more (Enter: next page, q: stop) --";
     const CLIP_TIMEOUT: u64 = 5;
 
     /// One mapping of the scanned process.
@@ -258,6 +260,16 @@ mod scan {
         p.send(line);
         p.send("\n");
         assert!(p.expect(PROMPT), "no prompt after a command");
+    }
+
+    /// What `line` printed: the text between its echo and the next
+    /// prompt, read from the cursor on. Holds names and keys: compare it,
+    /// never print it.
+    fn output(p: &mut Pty, line: &str) -> String {
+        p.send(line);
+        p.send("\n");
+        assert!(p.expect(&format!("{line}\r\n")), "the command's echo");
+        p.upto(PROMPT).expect("command output")
     }
 
     /// `__pause`, scan, SIGUSR1, back at the prompt.
@@ -560,18 +572,60 @@ mod scan {
         assert_eq!(c6.len(), 27, "generated length");
         p.send("\n");
         assert!(p.expect(PROMPT));
-        // The copy message names the canary key and entry (T-E2E-14),
-        // written from the model, so they are still only in the arena
-        // below. The scans run after the clipboard expiry, when C6 must
-        // be nowhere outside the arena either.
+        // Session codes (T-E2E-16): `ls` and `show -c` print N and K
+        // from the model, beside their codes; `copy -c` selects them by
+        // code. The copy messages name the canary key and entry
+        // (T-E2E-14), written from the model, so they are still only in
+        // the arena below. The scans run after the clipboard expiry, when
+        // C6 must be nowhere outside the arena either.
+        // Each output is read from the cursor, after the command's echo
+        // and up to the next prompt: `between` reads once without
+        // waiting, so it could run before `pwv` has answered.
+        let ls = output(&mut p, "ls");
+        let name = format!("  {N}");
+        let code = ls.split("\r\n").find_map(|l| l.strip_suffix(name.as_str()));
+        let code = code.expect("N's code").to_owned();
+        assert_eq!(code.len(), 3, "a code column");
+        let shown = output(&mut p, &format!("show -c {code}"));
+        assert!(shown.starts_with(&format!("{code}  {N}\r\n")), "N's line");
+        let key = format!("  {K}");
+        let num = shown
+            .split("\r\n")
+            .find_map(|l| l.strip_prefix("  ")?.strip_suffix(key.as_str()));
+        let num = num.expect("K's number").to_owned();
+        assert_eq!(num.len(), 2, "a number column");
+        let msg = format!("Copied \"{K}\" of \"{N}\". Clearing in {CLIP_TIMEOUT} s.");
+        run(&mut p, &format!("copy -c {code}.{num}"));
         run(&mut p, &format!("copy {N} {K}"));
         if display() {
-            let msg = format!("Copied \"{K}\" of \"{N}\". Clearing in {CLIP_TIMEOUT} s.");
-            assert!(p.saw(&msg), "the copy message");
+            assert_eq!(p.count(&msg), 2, "the copy messages");
             std::thread::sleep(Duration::from_secs(CLIP_TIMEOUT + 2));
         } else {
             assert!(!p.saw("Copied"), "a copy without a clipboard");
         }
+        // T-E2E-15: paused in `ls`, with N on screen (pages of one row:
+        // N sorts before `site`). The pager stores no line: N and K are
+        // still only in the arena.
+        p.resize(2, 80);
+        p.send("ls\n");
+        assert!(
+            p.expect(&format!("ls\r\n{code}  {N}\r\n{MORE}")),
+            "paused after N"
+        );
+        let paged = canaries(&[("P", P), ("N", N), ("K", K), ("C1", C1), ("C6", &c6)]);
+        let s = scan(p.pid(), &paged);
+        s.assert_complete();
+        for (k, c) in paged.iter().enumerate() {
+            let (inside, outside) = (s.count(k, arena, true), s.count(k, arena, false));
+            let at = s.outside(k, arena);
+            assert_eq!(outside, 0, "paused: {} outside the arena: {at:?}", c.label);
+            // UTF-8 of N, K, C1, C6: stored, so in the arena. Nothing else.
+            let stored = k >= 2 && k % 2 == 0;
+            assert_eq!(inside >= 1, stored, "paused: {} in the arena", c.label);
+        }
+        p.send("q\n");
+        assert!(p.expect(PROMPT), "no prompt after q");
+        p.resize(24, 80);
         p.send("passwd\n");
         assert!(p.answer("Current master password: ", P));
         assert!(p.answer("[Y/n] ", "n"));

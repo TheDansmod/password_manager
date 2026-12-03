@@ -104,7 +104,7 @@ The program is a strict layering of twelve small modules with no dependency cycl
 | `cli` | Command grammar, REPL loop, idle timeout, confirmation prompts, rendering of entries | No | No |
 | `term` | Raw `read(2)` and `write(2)` on fds 0 and 1, echo control via `termios`, `poll`-based idle timeout, control-character sanitisation, screen and scrollback clearing | No | No |
 | `clip` | Copy with expiry, clear-if-unchanged, clear at exit | No | No |
-| `vault` | In-memory model: an index over the decrypted plaintext held in the arena; all entry operations and their validation | Yes | No |
+| `vault` | In-memory model: an index over the decrypted plaintext held in the arena; all entry operations and their validation; the session codes (Section 9.3) | Yes (RNG injected for codes) | No |
 | `format` | Byte-level encode and decode of the header and the plaintext body; canonical form; padding | Yes | No |
 | `crypto` | Argon2id into arena-owned memory; XChaCha20-Poly1305 seal and open in place; key wrapping | Yes | No |
 | `gen` | Password and passphrase generation, entropy computation, embedded word list | Yes (RNG injected) | No |
@@ -135,10 +135,11 @@ Dependencies run only downward. `secmem` is the single destination for secret by
 5. `crypto` unwraps the DEK into the arena, then wipes the KEK and both password slots.
 6. The payload ciphertext is copied into the arena and decrypted in place.
 7. `format` validates the canonical plaintext, and `vault` builds an index of offsets into it.
+8. `vault` assigns every entry a random session code and every field a random number (Section 9.3). The code table exists only in process memory, for this session.
 
 **Data flow on a mutation and save**
 
-1. A `vault` operation validates its input, then writes the complete new canonical body, padded, into the arena's scratch half. The writer re-validates its own output, so a non-canonical body is an error, never a file. The halves are then swapped, and the previous live half is zeroised. On any error the scratch half is wiped and the live half is unchanged, byte for byte.
+1. A `vault` operation validates its input, then writes the complete new canonical body, padded, into the arena's scratch half. The writer re-validates its own output, so a non-canonical body is an error, never a file. The halves are then swapped, and the previous live half is zeroised. On any error the scratch half is wiped and the live half is unchanged, byte for byte. The operation also prepares the new code table, which replaces the old one only together with the new body, so on any error the codes are unchanged as well.
 2. To save, `vault` copies the live body into the scratch half, and `crypto` encrypts it in place there, so plaintext never exists outside the two halves.
 3. The ciphertext and tag are copied into a heap `Vec`; the scratch copy is decrypted back in place, which verifies the file just produced, and then wiped.
 4. `store` performs the atomic write and the backup rotation, then updates the rollback-state file.
@@ -200,9 +201,10 @@ The data region is partitioned once into **fixed, named slots**. There is no gen
 | `Kek`, `Dek`, `NewDek` | 32 B each | Key material |
 | `Gen` | 1 KiB | Freshly generated password or passphrase |
 | `Clip` | 1 KiB | The value currently on the clipboard, for clear-if-unchanged comparison |
+| `Page` | 4 KiB | The answer at the pager's prompt (Section 9.3), so that it never overwrites `Input`, which holds the arguments of the command being paged. A whole canonical line, as `Input` |
 | `VaultA`, `VaultB` | (data − above) / 2 each | Live and scratch copies of the canonical plaintext body (double buffer). The scratch half also holds the first entry of a value entered twice, and the body read by `import` |
 
-Every command ends by wiping `Input`, `Pw1`, `Pw2`, `Gen`, `Kek`, `NewDek`, and the scratch half. A slot's bytes past its current length are always zero.
+Every command ends by wiping `Input`, `Pw1`, `Pw2`, `Gen`, `Kek`, `NewDek`, `Page`, and the scratch half; `Page` is also wiped after each read. The fixed slots take 12,384 bytes, so at the smallest arena (256 KiB) each vault half still has about 122 KiB. A slot's bytes past its current length are always zero.
 
 **Type contract** (Rust-level, enforced by the compiler):
 
@@ -255,7 +257,7 @@ Secrets pass transiently through registers and stack frames inside the cipher an
 
 ### 5.7 No child processes
 
-The program never `fork`s or `exec`s: no editor, no pager, no `xclip` or `wl-copy`. `MADV_WIPEONFORK` exists only as defence in depth against future regressions. T-ENG-4 enforces the absence of `std::process::Command` by lint.
+The program never `fork`s or `exec`s: no editor, no external pager (`less`, `$PAGER`; pwv pages its own output, Section 9.3), no `xclip` or `wl-copy`. `MADV_WIPEONFORK` exists only as defence in depth against future regressions. T-ENG-4 enforces the absence of `std::process::Command` by lint.
 
 ### 5.8 Test-only introspection (cargo feature `memtest`)
 
@@ -507,16 +509,16 @@ Read-only commands (`ls`, `show`, `reveal`, `copy`, `gen` without storing) never
 | Command | Effect | Writes | Safeguards |
 | --- | --- | --- | --- |
 | `init [--kdf-memory MiB] [--kdf-time t]` | Create a vault | Yes | Refuses if the vault exists; password twice; strength policy (Section 6.5); offers a generated passphrase |
-| `ls [pattern]` | List entry names containing `pattern` (Unicode-aware case-insensitive substring) | No | Names only; never values (B10) |
-| `show <name>` (alias `cat`) | Print the entry name, then one line per field with its key only (`  <key>`) | No | Never prints any part of any value, so neither content nor length leaks (S6) |
-| `reveal <name> <field>` | Print one value, wait for Enter, then clear screen and scrollback | No | Explicit per-field request only |
-| `copy <name> <field>` (alias `cp`) | Copy one field's value to the clipboard with expiry, then say what was copied: `Copied "<key>" of "<name>". Clearing in <N> s.` (the stored key and the name, sanitised) | No | The field is required: there is no default field; with one argument, the usage error. Section 11.3 (S7) |
-| `add <name>` | Guided creation: repeatedly `Field key (. to finish): `, then `Value: hidden or gen [options]? [hidden] `. `hidden` (or Enter) reads the value with echo off, twice (`Value: `, `Again: `); `gen [opts]` generates it; `.` finishes | Yes | Refuses an existing name; warns on a case-insensitive near-duplicate; refuses duplicate keys, any other answer, and a mismatch of the two entries, and asks for the field again (B3, B6) |
-| `set <name> <field> [--gen [opts]]` | Create or replace one field | Yes | If the field exists, always asks `Replace the value of "<key>" in "<name>"? [y/N] ` (the stored key and the name, sanitised); then the value is read with echo off, twice, or generated with `--gen`. A mismatch changes nothing. With `--gen`, the value is generated (and its entropy printed) before the question, because the answer is read into the slot that holds the options; it is stored only after `y` or `yes` |
-| `unset <name> <field>` | Remove a field | Yes | Confirmation |
-| `mv <old> <new>` | Rename an entry | Yes | Refuses if `new` exists (B4) |
-| `mvfield <name> <old> <new>` | Rename a field key | Yes | Refuses if `new` exists in the entry (B4) |
-| `rm <name>` | Delete an entry | Yes | User must type the exact entry name |
+| `ls [pattern]` | List entry names containing `pattern` (Unicode-aware case-insensitive substring); in a session, one line per entry, `<code>  <name>` (Section 9.3) | No | Names only; never values (B10) |
+| `show <name>`, `show -c <code>` (alias `cat`) | Print the entry name, then one line per field with its key only (`  <key>`); in a session with the session codes, `<code>  <name>` and `  <nn>  <key>` | No | Never prints any part of any value, so neither content nor length leaks (S6) |
+| `reveal <name> <field>`, `reveal -c <code>.<nn>` | Print one value, wait for Enter, then clear screen and scrollback | No | Explicit per-field request only |
+| `copy <name> <field>`, `copy -c <code>.<nn>` (alias `cp`) | Copy one field's value to the clipboard with expiry, then say what was copied: `Copied "<key>" of "<name>". Clearing in <N> s.` (the stored key and the name, sanitised) | No | The field is required: there is no default field; with one argument, the usage error. Section 11.3 (S7) |
+| `add <name>` | Guided creation: repeatedly `Field key (. to finish): `, then `Value: hidden or gen [options]? [hidden] `. `hidden` (or Enter) reads the value with echo off, twice (`Value: `, `Again: `); `gen [opts]` generates it; `.` finishes. In a session, prints `Added "<name>" as <code>.` (the name from the model) | Yes | Refuses an existing name; warns on a case-insensitive near-duplicate; refuses duplicate keys, any other answer, and a mismatch of the two entries, and asks for the field again (B3, B6) |
+| `set <name> <field> [--gen [opts]]`, `set -c <code>.<nn> [--gen [opts]]`, `set -c <code> <field> [--gen [opts]]` | Create or replace one field (with `-c <code>.<nn>`, replace that field) | Yes | If the field exists, always asks `Replace the value of "<key>" in "<name>"? [y/N] ` (the stored key and the name, sanitised); then the value is read with echo off, twice, or generated with `--gen`. A mismatch changes nothing. With `--gen`, the value is generated (and its entropy printed) before the question, because the answer is read into the slot that holds the options; it is stored only after `y` or `yes` |
+| `unset <name> <field>`, `unset -c <code>.<nn>` | Remove a field | Yes | Asks `Remove "<key>" from "<name>"? [y/N] ` (the stored key and the name, sanitised) |
+| `mv <old> <new>`, `mv -c <code> <new>` | Rename an entry; it keeps its code | Yes | Refuses if `new` exists (B4) |
+| `mvfield <name> <old> <new>`, `mvfield -c <code>.<nn> <new>` | Rename a field key; it keeps its number | Yes | Refuses if `new` exists in the entry (B4) |
+| `rm <name>`, `rm -c <code>` | Delete an entry | Yes | User must type the exact entry name, with `-c` too |
 | `gen [opts]` | Generate a password or passphrase and copy it, without storing it | No | Prints only the entropy estimate unless `--show` |
 | `passwd [--kdf-memory] [--kdf-time] [--purge-backups]` | Change the master password; rotate salt and DEK (Section 6.3) | Yes | KDF parameters checked before any prompt; current password re-entered; new password twice; strength policy (E3). The backups still open with the old password: a notice says so, and `--purge-backups` deletes them after the durable save |
 | `import --from-stdin [--on-conflict abort or suffix]` | Merge a canonical body read from the stdin pipe (Section 12) | Yes | stdin must be a pipe; the strict parser validates; default `abort` on name conflict |
@@ -537,6 +539,36 @@ The `gen` options `--len`, `--classes`, `--symbols`, `--no-ambiguous`, `--words`
 - **Tokenizer:** arguments separated by spaces and tabs, double quotes for names containing spaces, and backslash escapes only for `\"` and `\\`, inside and outside quotes. Any other backslash sequence is an error, never silently accepted. A quote may start or end inside an argument (`a"b c"d` is `ab cd`), and `""` is an empty argument. At most 24 arguments. A bare `--` ends the options, so that a name starting with `--` (possible through `import`) can be addressed. A line is tokenized in place in the `Input` slot: quotes and escapes are removed by moving bytes towards the front, and arguments are byte ranges into the slot. The arguments of a one-shot command come from the shell and are used as given, not tokenized again. The tokenizer is fuzzed (T-FUZZ).
 - **Display sanitisation:** every name, key, and value printed is passed through `term::sanitize`. It renders C0 controls and DEL as `\xNN` (so LF in a value is shown as `\x0a`), C1 controls and the bidirectional overrides U+202A–U+202E and U+2066–U+2069 as `\u{NNNN}`, and a byte that is not UTF-8 as `\xNN`. This prevents terminal-escape injection and display spoofing from imported data. A backslash is not escaped, so that `reveal` shows a password exactly; a value containing the text `\x1b` looks like an escaped ESC, which allows no injection.
 - **Signals:** a minimal `sigaction` handler for SIGINT, SIGTERM, SIGHUP, and SIGQUIT only sets an atomic flag. It is installed without `SA_RESTART`, so a blocking read returns at once. SIGINT cancels the current command and returns to the prompt (a guided `add` is undone without a save). The others, and end of input (Ctrl-D), trigger an orderly exit with code 0: clear clipboard, restore `termios`, wipe, exit. `termios` is also restored by a `Drop` guard.
+- **Paging:** pwv pages the output of `help`, `ls`, `show`, and `doctor` itself; `reveal`, prompts, interactive commands, and error messages are not paged.
+  - **Size.** Each paged command reads the terminal size when it starts (`TIOCGWINSZ`, `sys::tty_size`), so a resize between commands applies. If the size is unknown, or has zero rows or columns, 24 rows × 80 columns are assumed.
+  - **Counting.** A page holds `rows − 1` display rows (at least one); the last row is for the prompt. A line takes `max(1, ⌈w / cols⌉)` rows, where `w` is the number of characters it emits after sanitisation: an escape counts by its length, and every other character as one column. Wide characters may make this undercount slightly; that is accepted. Lines are counted just before they are written; no output is buffered, and no line is stored.
+  - **Prompt.** When the next line does not fit, pwv writes `-- more (Enter: next page, q: stop) --` (dim, when styling is enabled) and reads one line into the `Page` slot, never into `Input`, which holds the running command's arguments. `q` or `Q` (surrounding whitespace ignored) stops the output, and the command succeeds: exit code 0 in one-shot mode, for `doctor` too, whatever it found. Any other answer shows the next page. An answer that is not UTF-8, or too long for the slot, is rejected with its message, and the prompt is shown again; a terminal in canonical mode passes at most 4,095 bytes and the newline, which fit. With styling, the answered prompt line is erased (`ESC[1A ESC[2K`). The prompt appears only before another line, so output that fits on one page never prompts.
+  - **Waiting.** The prompt waits in the `poll` loop of every prompt (Section 11.1): idle expiry exits as usual, clipboard expiry is handled and the wait goes on, SIGINT cancels the command and returns to the `pwv>` prompt, and SIGTERM, SIGHUP, and SIGQUIT exit as usual.
+- **Session codes:** short codes select entries and fields in a session, without typing names.
+  - **Spaces.** An entry code is 3 letters `a`–`z` (17,576 values), shown in lower case and accepted in either case. A field number is 2 digits `00`–`99` (100 values), unique within its entry; different entries may use the same numbers.
+  - **Lifetime.** Codes exist only in process memory for one unlocked session and are never written to any file; the format is unchanged.
+
+    | Event | Effect on codes |
+    | --- | --- |
+    | Vault opened (any mode) | Every entry gets a distinct random code, every field a random number distinct within its entry |
+    | `add` | The new entry gets a fresh code, and each new field a fresh number |
+    | `set` creating a field | The field gets a fresh number within its entry |
+    | `set` replacing a field, `mvfield` | The field keeps its number |
+    | `mv` | The entry keeps its code, though its sort position changes |
+    | `unset` | The field's number is retired |
+    | `rm` | The entry's code is retired, and with it all its field numbers |
+    | `add` cancelled (SIGINT, or an error after the entry was created) | The provisional entry's code is retired (the cancel is an `rm`) |
+    | `import` | Merged entries get fresh codes; existing entries keep theirs |
+    | `passwd` | No change |
+    | Any operation that fails | The code table is exactly as before the operation |
+
+  - **Fresh** means never assigned before in this session to that scope: the whole vault for entry codes, the entry for field numbers. Retired codes are never reused within the session, so a code read from earlier output can never select a different entry or field. A fresh code is chosen uniformly among the fresh codes of its scope: an unbiased index `k` (rejection sampling of 32-bit draws, at most 16 draws, then an internal error) selects the `k`-th fresh code, so selection ends after a fixed number of draws. The randomness is the OS CSPRNG (`getrandom`, as for `gen`); tests inject a seeded source as a closure (`vault` may not use `gen`, which shares its layer).
+  - **Exhaustion.** If no fresh code remains in the scope, the operation is refused before anything changes, with `no unused codes are left in this session; quit and start pwv again`. This takes 17,576 entry assignments, or 100 field assignments within one entry, in one session. It is checked after the count limits (Section 9.2) and before capacity.
+  - **The table** is part of `vault::Model` and is updated by the same model operations that change entries and fields, so `cli` cannot forget to update it. It holds codes and positions only, no names, keys, or values, so it lives on the ordinary heap (the zeroizing allocator wipes it when freed); its contents are not secret.
+  - **Syntax.** `-c` is an option without a value, declared only by `show`, `reveal`, `copy`, `set`, `unset`, `mv`, `mvfield`, and `rm` (see Section 9.2 for each form). With `-c`, the first positional argument is a selector: `<code>`, or `<code>.<nn>` (three letters, a dot, exactly two digits). `-c` may appear anywhere before a bare `--`; after `--`, and for every other command, `-c` is an ordinary argument, as is any other token starting with a single `-` (so `show -- -c` shows the entry named `-c`). Without `-c`, an argument is always a name, even if it looks like a code: `show abc` shows the entry named `abc`.
+  - **Errors.** A selector of the wrong form, or an entry code where a field is needed (or the reverse), fails with `expected a code such as abc, or abc.12 for a field`, which never echoes the token. Unknown codes fail with `no entry has that code in this session` or `that entry has no field with that number`.
+  - **One-shot mode.** `-c` is refused with exit code 1 and `codes exist only inside a session: run pwv, then the command`, before the master password is asked: each one-shot invocation unlocks the vault again, which assigns new codes. One-shot `ls` and `show` print no codes, and `add` names no code.
+  - **Display.** `ls` prints `<code>  <name>`, the code dim and the name bold (when styling is enabled); the code column is always 3 characters, so names start at column 6. `show` prints `<code>  <name>`, then `  <nn>  <key>` per field. A command given a code resolves it to the entry's name and field's key in the model, copies them into the `Pw1` and `Pw2` slots, and proceeds exactly as with names: `copy` names the key and entry it copied (Section 11.3), `set` and `unset` ask naming them, and `rm` still requires the exact entry name. All of these write names and keys from the model or the arena (Invariant M).
 - **Idle timeout:** enforced at every prompt, one-shot commands included. On expiry: clear clipboard, wipe, print "Locked after N s without input.", and exit with code 0.
 - **No clipboard:** `copy` and `gen` fail with exit code 4 and a fixed message when no clipboard is reachable, and with another fixed message in a build without the `clipboard` feature. `gen --show` prints the value before it tries the clipboard.
 - **Exit codes:** 0 success; 1 user error; 2 authentication failure; 3 vault integrity or rollback refusal; 4 environment refusal (permissions, `mlock`, filesystem); 5 internal error. In detail: a body too large for the arena is 1 (`--arena-size` fixes it); a missing vault at open, or an existing one at `init`, is 1; a damaged state file is 3; path, file type, owner, mode, foreign filesystem, lock, and I/O errors of `store` are 4; a panic is 5.
@@ -613,10 +645,10 @@ All interaction passes through two small modules. `term` owns `/dev/tty`, and `c
 ### 11.1 `term`: input
 
 - Open `/dev/tty` once with `O_RDWR | O_CLOEXEC`. If it cannot be opened, exit with code 4.
-- Lines are read in canonical mode by raw `read(2)` into the `Input` slot. The slot is 4 KiB, matching the kernel's canonical line limit of 4,095 bytes.
+- Lines are read in canonical mode by raw `read(2)` into the `Input` slot (the pager's answer into the `Page` slot). Both slots are 4 KiB, matching the kernel's canonical line limit of 4,095 bytes.
 - An over-long line is drained to the newline and rejected. It is never truncated silently.
 - **Hidden input** clears `ECHO` (keeping `ICANON` and `ISIG`) under a `TermiosGuard` whose `Drop` restores the saved settings. The signal path restores them as well. Echo is turned off before the prompt is written: the kernel echoes at typing time, so a password typed ahead of the prompt would otherwise be shown.
-- **Waiting** is `poll(tty, timeout)`, where timeout = min(idle deadline, clipboard deadline) − now.
+- **Waiting** is `poll(tty, timeout)`, where timeout = min(idle deadline, clipboard deadline) − now. Every prompt and the pager's prompt wait in this one loop.
   - Idle expiry: orderly exit (Section 9.3).
   - Clipboard expiry: the clip check in 11.3, then resume waiting.
 - Input bytes are validated as UTF-8 before use. Invalid input is rejected with a generic message that never echoes the bytes back.
@@ -627,7 +659,8 @@ All interaction passes through two small modules. `term` owns `/dev/tty`, and `c
 - A secret is written directly from its slot in at most three calls: prefix, value, suffix. It is never concatenated into a heap buffer.
 - `sanitize` (Section 9.3) is applied to everything derived from vault content. Sanitising a secret writes escape sequences chunk by chunk from the slot, again without an intermediate copy.
 - `clear_screen` writes `ESC[H ESC[2J ESC[3J`. `ESC[3J`, which clears scrollback, is honoured by most modern emulators. Section 18 notes the exceptions.
-- Styling uses bold for entry names. It is emitted only if the TTY is a real terminal, `TERM` ≠ `dumb`, and `NO_COLOR` is unset.
+- Styling uses bold for entry names, and dim for the pager's prompt, which is erased once answered. It is emitted only if the TTY is a real terminal, `TERM` ≠ `dumb`, and `NO_COLOR` is unset (and `--no-color` is not given).
+- Paged output (Section 9.3) is written line by line as before: names and keys straight from the model through `write_sanitized`. The pager only counts each line's width before it is written.
 
 ### 11.3 `clip`: copy with expiry
 
@@ -763,6 +796,9 @@ The test suite is the specification's enforcement mechanism. Fourteen families o
 | --- | --- | --- |
 | T-VAULT-1 | Model-based testing: `proptest` generates sequences of up to 200 operations (`add`, `set`, `unset`, `mv`, `mvfield`, `rm`, `import`) with adversarial names and values (Unicode, limit lengths, near-duplicates). Apply them to the implementation and to a reference `BTreeMap`; compare after every operation, legacy markers included (after any successful operation, every marker is 1); save and reopen every 10 operations | Always equal |
 | T-VAULT-2 | Every colliding `mv`, `mvfield`, `add`, or `import` | Returns `Err`; model and file byte-identical to before |
+| T-VAULT-3 | Session codes, model-based: `proptest` sequences of up to 200 operations, failing ones included, with a seeded code source, against the T-VAULT-1 reference and an identity map of codes; half the cases in the smallest arena, prefilled near capacity. Also: an operation that draws codes and then fails on capacity; codes at open; the lookups and the code forms | After every operation: (i) entry codes distinct, field numbers distinct within each entry; (ii) every earlier code and number still selects the same entry or field unless it was removed; (iii) a retired code or number selects nothing and is never assigned again; (iv) a failing operation leaves the table identical; (v) codes and numbers in range and well formed. Every kind of operation both succeeds and fails |
+| T-VAULT-4 | Exhaustion: 100 field numbers of one entry (with removals in between), then all 17,576 entry codes (`add` and `rm`); also the picker on an empty scope and on a source that is always rejected | Each code assigned once; the next field creation, `add`, or `import` is refused with the exhaustion error, model and table unchanged; the 64-field limit is checked first; renames and removals still work; the picker gives up after 16 draws |
+| T-VAULT-5 | Uniformity: 10⁵ first assignments from an empty table, with a seeded `ChaCha20Rng`, for entry codes and for field numbers; and from a scope with half the numbers taken | Chi-square below the critical value at α = 10⁻⁶ (18,480.628 for 17,575 degrees of freedom, 180.792 for 99, 111.136 for 49); a taken number never comes out |
 
 ### 14.7 End-to-end, through a PTY (`expectrl`)
 
@@ -782,6 +818,9 @@ The test suite is the specification's enforcement mechanism. Fourteen families o
 | T-E2E-12 | stdin or stdout redirected and `/dev/tty` unavailable (`setsid` without a controlling TTY) | Exit code 4 |
 | T-E2E-13 | `add` and `set` of every kind of key; a mismatch of the two entries; replacing an existing field, with and without `--gen`; the `typed` answer, `--sensitive`, `--plain`; `copy <name>` without a field | Every value is read with echo off, twice; a mismatch is refused and asked again; replacing always asks first; the removed answer and options are refused; `copy` without a field gives the usage error |
 | T-E2E-14 | The aliases: the command table, and `cp` and `cat` against `copy` and `show` with the same arguments, in a session and one-shot. The copy message (X11), with a name and a key containing bidirectional controls (ESC cannot be stored, Section 7.2) | The only aliases are `cp`, `cat`, `exit`, and `lock`; `cp` and `cat` give exactly the output, errors, and exit codes of `copy` and `show`; `help` names them. The message names the stored key and the name, with the controls shown as escapes and never raw; one-shot, it ends with `(Enter to clear now).`; `gen` keeps `Copied.`; a failed copy prints no message |
+| T-E2E-15 | The pager, on a PTY of 10 rows × 40 columns: (a) `ls` of 30 entries; (b) a name wrapping over 3 rows; (c) output of exactly 9 rows; (d) the idle timeout during the pause (X11); (e) SIGINT during the pause; (f) a resize to 20 rows; (g) `help` and `doctor`, one-shot and in a session; (h) an over-long answer and one that is not UTF-8 at the pause, during `ls <pattern>`. Also the row accounting and width (pure), `show`, and the clipboard deadline passing during the pause (X11) | (a) pauses after 9 display rows, Enter shows the next page, `q` stops and the next `pwv>` prompt appears; (b) counts 3 rows; (c) never prompts; (d) exits with code 0 and a cleared clipboard; (e) returns to `pwv>`; (f) pages at 19; (g) paged, `q` exits 0; (h) nothing of the answer runs, a rejected answer is asked again, and the pattern in `Input` keeps filtering; the clipboard is cleared and the pause goes on |
+| T-E2E-16 | Session codes, in a session: `ls`, `show`, `show -c` (and `cat -c`, in upper case), `reveal -c`, `set -c` in both forms, `unset -c`, `mv -c`, `mvfield -c`, `rm -c`, `copy -c` and `cp -c` (X11); malformed selectors, a selector of the wrong kind, unknown codes and numbers; `show abc` and `show -- -c`; `help`. Also the grammar (pure): which commands take `-c`, its arity, `--`, and the selector forms | `ls` shows `<code>  <name>`; `add` names the code it assigned; each `-c` form acts on the entry or field the code selects, as the name form would; `mv` keeps the code and `mvfield` the number; `rm -c` still needs the exact name, and afterwards the code is unknown; the fixed messages, without echoing the token; without `-c`, arguments are names |
+| T-E2E-17 | One-shot `-c` for every command that has it; one-shot `ls`, `show`, and `show -- -c` | Exit code 1 with the session-only message before any password prompt; `ls` and `show` print no codes; after `--`, `-c` is a name |
 
 ### 14.8 Clipboard (X11 via Xvfb in CI)
 
@@ -799,14 +838,14 @@ The test suite is the specification's enforcement mechanism. Fourteen families o
 | T-MEM-1 | Parse `/proc/<pid>/smaps` for the arena | `Locked:` equals the data-region size; `VmFlags` contains `dd` and `wf`; both guard mappings are `---p` |
 | T-MEM-2 | A test-only command writes one byte past the last slot, in a child process | Child dies by SIGSEGV |
 | T-MEM-3 | Drop a slot, then the arena (via the `memtest` snapshot hook taken just before `munmap`) | All bytes zero |
-| T-MEM-4 | **Canary scan** (`memtest` build). The vault holds secret canary C₁; the master password is canary P; the user types C₂ in `set`, and C₃ is generated. Run `show`, `reveal`, `copy`, `set`, and `gen`, then pause; the harness reads every readable mapping via `/proc/<pid>/mem` and searches for each canary in UTF-8 and UTF-16LE. Then `lock`, which wipes, pauses before `exit`, and is scanned again. Also: an entry name and field key as canaries, also written in a `copy` message, `add` with a generated value, `passwd` to a chosen password and to a generated passphrase (scanned mid-session); `init` with the generated passphrase, `import` of a canary body from a pipe, a wrong password, and a refused rollback (each scanned after the wipe) | Mid-session: matches only inside the arena; no master password (old or new) found anywhere. After lock or any exit: zero matches anywhere |
+| T-MEM-4 | **Canary scan** (`memtest` build). The vault holds secret canary C₁; the master password is canary P; the user types C₂ in `set`, and C₃ is generated. Run `show`, `reveal`, `copy`, `set`, and `gen`, then pause; the harness reads every readable mapping via `/proc/<pid>/mem` and searches for each canary in UTF-8 and UTF-16LE. Then `lock`, which wipes, pauses before `exit`, and is scanned again. Also: an entry name and field key as canaries, also written in a `copy` message, listed by `ls` and `show -c` with their codes, copied by `copy -c`, and scanned while paused in `ls` with the name on screen, `add` with a generated value, `passwd` to a chosen password and to a generated passphrase (scanned mid-session); `init` with the generated passphrase, `import` of a canary body from a pipe, a wrong password, and a refused rollback (each scanned after the wipe) | Mid-session: matches only inside the arena; no master password (old or new) found anywhere. After lock or any exit: zero matches anywhere |
 | T-MEM-5 | Release build. Read `/proc/<pid>/limits`; attempt `ptrace(PTRACE_ATTACH)` and a `/proc/<pid>/mem` read from a sibling (non-parent) process; send SIGSEGV | Core limit 0; attach and read refused; no core file and no `coredumpctl` entry |
 | T-MEM-6 | In tests, the global allocator wraps an asserting layer that checks every block is zero when it reaches `System::dealloc`, across the whole test suite | Never violated |
 | T-MEM-7 | After unlock, `/proc/<pid>/maps` | KDF region no longer mapped; in `memtest`, its bytes were zero before `munmap` |
 
 ### 14.10 Fuzzing (`cargo-fuzz`, libFuzzer)
 
-Targets: T-FUZZ-1 header parser; T-FUZZ-2 body parser; T-FUZZ-3 full open with `testkdf` parameters; T-FUZZ-4 REPL tokenizer and command parser; T-FUZZ-5 `sanitize`; T-FUZZ-6 import merge.
+Targets: T-FUZZ-1 header parser; T-FUZZ-2 body parser; T-FUZZ-3 full open with `testkdf` parameters; T-FUZZ-4 REPL tokenizer, command parser, and `-c` selector parser; T-FUZZ-5 `sanitize`; T-FUZZ-6 import merge.
 
 - **Invariants:** no panic; no allocation above 64 MiB (`-rss_limit_mb=256`); no input taking more than 1 s; for T-FUZZ-2, any accepted input satisfies the round-trip identity.
 - **Budget:** 60 s per target on every pull request; 30 min per target nightly.

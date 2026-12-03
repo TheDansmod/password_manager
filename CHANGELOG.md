@@ -9,6 +9,14 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Aliases: `cp` for `copy` and `cat` for `show`.
+- Paging of long output: `help`, `ls`, `show`, and `doctor` pause after
+  each screenful (Enter: next page, `q`: stop).
+- Session codes and `-c`: in a session, `ls` and `show` print a
+  three-letter code for each entry and a two-digit number for each field,
+  and `show`, `reveal`, `copy`, `set`, `unset`, `mv`, `mvfield`, and `rm`
+  accept `-c <code>` or `-c <code>.<nn>` instead of names. Codes are
+  random, last for one session only, and are never stored; `add` says
+  which code it assigned.
 
 ### Changed
 
@@ -17,6 +25,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `copy` needs a field: `copy <name> <field>`.
 - `copy` says what it copied: `Copied "<key>" of "<name>". Clearing in
   <N> s.`
+- `unset` names what it removes: `Remove "<key>" from "<name>"? [y/N]`.
 - All values are entered hidden, twice, in `add` and `set`, unless
   generated; `set` asks before it replaces any existing value.
 

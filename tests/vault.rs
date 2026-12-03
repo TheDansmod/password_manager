@@ -1,7 +1,9 @@
 //! M5 gate (spec Section 14.6): T-VAULT-1 (model-based test against a
 //! reference `BTreeMap`) and T-VAULT-2 (colliding operations leave model and
 //! file byte-identical), and the `vault` half of T-FMT-5 (every body
-//! `vault` emits carries the legacy marker 1). Also: import parsing and
+//! `vault` emits carries the legacy marker 1). Session codes: T-VAULT-3
+//! (model-based, by identity) and T-VAULT-4 (exhaustion); T-VAULT-5
+//! (uniformity) is a unit test in `src/vault.rs`. Also: import parsing and
 //! truncation (Section 15.5 checklist), limits, capacity, the index, and
 //! the T-FUZZ-6 corpus seeds.
 //!
@@ -25,9 +27,9 @@ use pwv::crypto;
 use pwv::format::{self, BLOCK, BodyWriter, Error as F, Header, entry_at, padded_len, parse_body};
 use pwv::secmem::{DEFAULT_ARENA, MIN_ARENA, SecureArena};
 use pwv::store::{Paths, Store};
-use pwv::vault::{self, Error as E, IMPORT_SUFFIX, Model};
+use pwv::vault::{self, Code, ENTRY_CODES, Error as E, FIELD_NUMBERS, IMPORT_SUFFIX, Model, Num};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[global_allocator]
@@ -1522,6 +1524,9 @@ fn error_messages_are_fixed_and_content_free() {
         E::FieldExists,
         E::NoEntry,
         E::NoField,
+        E::NoCode,
+        E::NoNumber,
+        E::CodesExhausted,
     ];
     let mut seen = std::collections::HashSet::new();
     for e in own {
@@ -1837,5 +1842,515 @@ fn fuzz_import_corpus_seeds_are_committed() {
         }
         let got = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         assert!(got == bytes, "{} is stale", path.display());
+    }
+}
+
+// ------------------------------------------------------- session codes
+
+/// A seeded code source (splitmix64): deterministic codes for the tests
+/// whose subject is the table; T-VAULT-5 tests the statistics.
+fn source(seed: u64) -> vault::Random {
+    let mut x = seed;
+    Box::new(move |b: &mut [u8]| {
+        for byte in b {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            *byte = (z ^ (z >> 31)).to_le_bytes()[0];
+        }
+        Ok(())
+    })
+}
+
+/// The code table as the model shows it, per entry in name order: its
+/// code, its name, and per field its number and key.
+type Table = Vec<(Code, Vec<u8>, Vec<(Num, Vec<u8>)>)>;
+
+fn table(m: &Model<'_>) -> Table {
+    m.coded()
+        .map(|(c, e)| {
+            let (c2, nums) = m.codes(e.name).expect("codes of a listed entry");
+            assert!(c == c2, "coded and codes disagree");
+            assert_eq!(nums.len(), e.fields.clone().count(), "a number per field");
+            let fields = nums
+                .iter()
+                .zip(e.fields.clone())
+                .map(|(n, f)| (*n, f.key.to_vec()))
+                .collect();
+            (c, e.name.to_vec(), fields)
+        })
+        .collect()
+}
+
+/// What the table must hold after `act` succeeded, per entry name: its
+/// code before (`None`: a fresh one), and per field its number before
+/// (`None`: fresh). `r` is the reference before `act`.
+type Expect = BTreeMap<Vec<u8>, (Option<Code>, Vec<Option<Num>>)>;
+
+fn expected(before: &Table, r: &Ref, act: &Act) -> Expect {
+    let mut x: Expect = before
+        .iter()
+        .map(|(c, n, fs)| {
+            (
+                n.clone(),
+                (Some(*c), fs.iter().map(|f| Some(f.0)).collect()),
+            )
+        })
+        .collect();
+    let pos = |n: &[u8], k: &[u8]| r[n].iter().position(|f| ci(&f.0, k));
+    match act {
+        Act::Add(n) => {
+            x.insert(n.clone(), (None, vec![]));
+        }
+        Act::Set(n, k, _) => {
+            if pos(n, k).is_none() {
+                x.get_mut(n).expect("entry").1.push(None);
+            }
+        }
+        Act::Unset(n, k) => {
+            let p = pos(n, k).expect("field");
+            x.get_mut(n).expect("entry").1.remove(p);
+        }
+        Act::Mv(o, n) => {
+            let e = x.remove(o).expect("entry");
+            x.insert(n.clone(), e);
+        }
+        Act::MvField(..) => {}
+        Act::Rm(n) => {
+            x.remove(n);
+        }
+        Act::Import(imp, _) => {
+            for (name, fs) in imp {
+                let t = if r.contains_key(name) {
+                    suffixed(name)
+                } else {
+                    name.clone()
+                };
+                x.insert(t, (None, vec![None; fs.len()]));
+            }
+        }
+    }
+    x
+}
+
+/// Every code ever assigned in the session, and per entry code the
+/// numbers ever assigned in that entry.
+#[derive(Default)]
+struct Ever {
+    codes: BTreeSet<Code>,
+    nums: BTreeMap<Code, BTreeSet<Num>>,
+}
+
+/// T-VAULT-3's checks of `t` (the table after operation `at`) against `x`
+/// (`None`: no expectation, the initial assignment): codes in range and
+/// well formed (v); distinct codes, numbers distinct per entry (i); kept
+/// codes and numbers unchanged, new ones never assigned before (ii, iii);
+/// lookups by code and number select the right entry and field, and
+/// retired codes and numbers select nothing (ii, iii). Messages name the
+/// operation index only (rule 9).
+fn check_table(
+    m: &Model<'_>,
+    t: &Table,
+    x: Option<&Expect>,
+    ever: &mut Ever,
+    at: usize,
+) -> Result<(), TestCaseError> {
+    let mut codes = BTreeSet::new();
+    for (c, name, fs) in t {
+        let l = c.letters();
+        prop_assert!(l.iter().all(u8::is_ascii_lowercase), "op {at}: letters");
+        prop_assert!(
+            Code::parse(&l) == Some(*c) && c.index() < ENTRY_CODES,
+            "op {at}: code"
+        );
+        prop_assert!(codes.insert(*c), "op {at}: two entries share a code");
+        let mut nums = BTreeSet::new();
+        for (n, _) in fs {
+            prop_assert!(Num::parse(&n.digits()) == Some(*n), "op {at}: number");
+            prop_assert!(n.index() < FIELD_NUMBERS, "op {at}: number range");
+            prop_assert!(nums.insert(*n), "op {at}: two fields share a number");
+        }
+        let (want_c, want_n) = match x {
+            Some(x) => x
+                .get(name)
+                .cloned()
+                .ok_or_else(|| TestCaseError::fail(format!("op {at}: an unexpected entry")))?,
+            None => (None, vec![None; fs.len()]),
+        };
+        match want_c {
+            Some(w) => prop_assert!(*c == w, "op {at}: an entry's code changed"),
+            None => prop_assert!(ever.codes.insert(*c), "op {at}: a code was reused"),
+        }
+        prop_assert_eq!(fs.len(), want_n.len(), "op {}: field count", at);
+        let seen = ever.nums.entry(*c).or_default();
+        for ((n, _), w) in fs.iter().zip(&want_n) {
+            match w {
+                Some(w) => prop_assert!(n == w, "op {at}: a field's number changed"),
+                None => prop_assert!(seen.insert(*n), "op {at}: a number was reused"),
+            }
+        }
+        // Lookups select this entry and these fields.
+        let e = m.by_code(*c);
+        prop_assert!(
+            e.is_ok_and(|e| e.name == name.as_slice()),
+            "op {at}: by_code"
+        );
+        for (n, key) in fs {
+            let f = m.by_number(*c, *n);
+            prop_assert!(
+                f.is_ok_and(|(e, f)| e.name == name.as_slice() && f.key == key.as_slice()),
+                "op {at}: by_number"
+            );
+        }
+    }
+    if let Some(x) = x {
+        prop_assert_eq!(t.len(), x.len(), "op {}: entry count", at);
+    }
+    // Retired codes and numbers select nothing.
+    for c in ever.codes.difference(&codes) {
+        prop_assert!(
+            m.by_code(*c).err() == Some(E::NoCode),
+            "op {at}: a retired code"
+        );
+        let n = Num::from_index(0).expect("00");
+        prop_assert!(m.by_number(*c, n).is_err_and(|e| e == E::NoCode), "op {at}");
+    }
+    for (c, _, fs) in t {
+        for n in &ever.nums[c] {
+            if !fs.iter().any(|f| f.0 == *n) {
+                let got = m.by_number(*c, *n).err();
+                prop_assert!(got == Some(E::NoNumber), "op {at}: a retired number");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// T-VAULT-3 (model-based, proptest, up to 200 operations including
+/// failing ones), against the T-VAULT-1 reference and an identity map of
+/// codes: see [`check_table`]; a failing operation leaves the table
+/// identical (iv), also when it fails on capacity after its codes were
+/// drawn (the smallest arena, prefilled to near capacity as in T-VAULT-1).
+#[test]
+fn t_vault_3_codes_follow_their_entries_and_fields() {
+    let strategy = (
+        any::<u64>(),
+        prop::sample::select(vec![MIN_ARENA, DEFAULT_ARENA]),
+        // 26 to 30 entries of about 4 KiB: within one value of capacity.
+        26usize..=30,
+        prop::collection::vec(op(), 1..=200),
+    );
+    let seen = RefCell::new(BTreeMap::<String, usize>::new());
+    let mut runner = TestRunner::new(cases(32));
+    runner
+        .run(&strategy, |(seed, size, fill, ops)| {
+            let mut a = SecureArena::new(size, true).expect("arena");
+            let s = a.slots().expect("slots");
+            let cap = s.vault_b.capacity();
+            let mut r = if size == MIN_ARENA {
+                filler(fill)
+            } else {
+                sample()
+            };
+            let mut live = s.vault_a;
+            put(&mut live, &serialize(&r));
+            let mut m = Model::with_random(live, s.vault_b, source(seed)).expect("model");
+            let mut ever = Ever::default();
+            let mut t = table(&m);
+            check_table(&m, &t, None, &mut ever, 0)?;
+            prop_assert_eq!(t.len(), r.len());
+            for (at, op) in ops.iter().enumerate() {
+                let act = resolve(&r, op);
+                let before = r.clone();
+                let want = ref_apply(&mut r, &act, cap);
+                let got = model_apply(&mut m, &act);
+                prop_assert_eq!(&got, &want, "op {} ({})", at, act.kind());
+                let after = table(&m);
+                let kind = match &act {
+                    Act::Set(n, k, _)
+                        if before
+                            .get(n)
+                            .is_some_and(|fs| fs.iter().any(|f| ci(&f.0, k))) =>
+                    {
+                        "set-replace"
+                    }
+                    Act::Set(..) => "set-new",
+                    _ => act.kind(),
+                };
+                let outcome = label(&got);
+                *seen
+                    .borrow_mut()
+                    .entry(format!("{kind}:{outcome}"))
+                    .or_default() += 1;
+                if got.is_err() {
+                    prop_assert!(after == t, "op {at}: a failed op changed the table");
+                } else {
+                    let x = expected(&t, &before, &act);
+                    check_table(&m, &after, Some(&x), &mut ever, at)?;
+                }
+                t = after;
+            }
+            Ok(())
+        })
+        .expect("T-VAULT-3");
+    // Not vacuous: every kind of change succeeded and failed somewhere
+    // (`failed_rewrites_leave_the_codes_unchanged` pins the capacity case).
+    let seen = seen.into_inner();
+    let count = |k: &str| seen.get(k).copied().unwrap_or(0);
+    let kinds = [
+        "add",
+        "set-new",
+        "set-replace",
+        "unset",
+        "mv",
+        "mvfield",
+        "rm",
+    ];
+    for kind in kinds.into_iter().chain(["import", "import-suffix"]) {
+        let failed: usize = seen
+            .iter()
+            .filter(|(k, _)| k.starts_with(&format!("{kind}:")) && !k.ends_with(":ok"))
+            .map(|(_, n)| n)
+            .sum();
+        let ok = count(&format!("{kind}:ok"));
+        assert!(ok > 0 || cfg!(miri), "{kind} never succeeded: {seen:?}");
+        assert!(failed > 0 || cfg!(miri), "{kind} never failed: {seen:?}");
+    }
+}
+
+/// T-VAULT-4: exhaustion. One entry's 100 field numbers (64 fields at
+/// most at a time, so with removals in between), then all 17,576 entry
+/// codes (`add` and `rm`, at most 10,000 entries at a time): each code is
+/// assigned once, and the next assignment is refused, with the model and
+/// the table unchanged, by `set`, `add`, and `import` alike. Operations
+/// that assign nothing still work.
+#[test]
+#[cfg_attr(miri, ignore = "17,576 rewrites: native only")]
+fn t_vault_4_codes_run_out_cleanly() {
+    let mut a = arena();
+    let sl = a.slots().expect("slots");
+    let mut m = Model::with_random(sl.vault_a, sl.vault_b, source(4)).expect("model");
+    let key = |p: &str, i: usize| s(&format!("{p}{i:02}"));
+    m.add(b"e").expect("add");
+    for i in 0..64 {
+        m.set(b"e", &key("k", i), b"v").expect("set");
+    }
+    for i in 0..36 {
+        m.unset(b"e", &key("k", i)).expect("unset");
+        m.set(b"e", &key("j", i), b"v").expect("set");
+    }
+    let mut seen = BTreeSet::new();
+    let (_, nums) = m.codes(b"e").expect("e");
+    assert_eq!(nums.len(), 64);
+    seen.extend(nums.iter().copied());
+    // At 64 fields the field limit comes first (Section 9.2 order); with
+    // room for a field, no number is left.
+    assert_eq!(m.set(b"e", b"new", b"v"), Err(E::Invalid(F::FieldCount(0))));
+    m.unset(b"e", b"j35").expect("unset");
+    let (body, t) = (m.body().to_vec(), table(&m));
+    assert_eq!(m.set(b"e", b"new", b"v"), Err(E::CodesExhausted));
+    assert!(
+        m.body() == body && table(&m) == t,
+        "a refused set changed the model"
+    );
+    assert!(m.scratch().is_empty());
+    // Replacing a value, renaming a field, removing one: no new number.
+    m.set(b"e", b"K40", b"w").expect("replace");
+    m.mvfield(b"e", b"k40", b"renamed").expect("mvfield");
+    m.unset(b"e", b"renamed").expect("unset");
+    assert_eq!(m.set(b"e", b"k40", b"v"), Err(E::CodesExhausted));
+    // Another entry has numbers of its own.
+    m.add(b"f").expect("add");
+    m.set(b"f", b"k", b"v").expect("set in another entry");
+    // Entry codes: `e` and `f` took two (`e` goes now: its 63 fields make
+    // every rewrite slow); 17,573 add-rm rounds take all but one; an
+    // import of two is refused, then one add takes the last.
+    let mut codes: BTreeSet<Code> = table(&m).iter().map(|e| e.0).collect();
+    m.rm(b"e").expect("rm");
+    for _ in 0..ENTRY_CODES - 3 {
+        m.add(b"x").expect("add");
+        assert!(
+            codes.insert(m.codes(b"x").expect("x").0),
+            "a code was reused"
+        );
+        m.rm(b"x").expect("rm");
+    }
+    let two = Ref::from([(s("i1"), vec![]), (s("i2"), vec![(s("k"), true, s("v"))])]);
+    let (body, t) = (m.body().to_vec(), table(&m));
+    put(m.scratch(), &serialize(&two));
+    assert_eq!(m.import(false), Err(E::CodesExhausted));
+    assert!(
+        m.body() == body && table(&m) == t,
+        "a refused import changed the model"
+    );
+    assert!(m.scratch().is_empty());
+    m.add(b"last").expect("the last code");
+    assert!(codes.insert(m.codes(b"last").expect("last").0));
+    assert_eq!(codes.len(), ENTRY_CODES, "every code once");
+    let (body, t) = (m.body().to_vec(), table(&m));
+    assert_eq!(m.add(b"y"), Err(E::CodesExhausted));
+    let one = Ref::from([(s("i1"), vec![])]);
+    put(m.scratch(), &serialize(&one));
+    assert_eq!(m.import(false), Err(E::CodesExhausted));
+    assert!(
+        m.body() == body && table(&m) == t,
+        "a refused add changed the model"
+    );
+    // Checks before exhaustion still come first: an existing name.
+    assert_eq!(m.add(b"f"), Err(E::EntryExists));
+    // Renaming and removing still work, and keep or retire codes.
+    let c = m.codes(b"last").expect("last").0;
+    m.mv(b"last", b"a-first").expect("mv");
+    assert_eq!(
+        m.codes(b"a-first").expect("moved").0,
+        c,
+        "mv keeps the code"
+    );
+    m.rm(b"a-first").expect("rm");
+    assert_eq!(m.by_code(c).err(), Some(E::NoCode));
+    assert_eq!(
+        m.add(b"z"),
+        Err(E::CodesExhausted),
+        "a retired code is not reused"
+    );
+}
+
+/// An operation that draws codes and then fails on capacity (a new field,
+/// an import) leaves the table as it was; the codes it drew are not
+/// retired, so the next success is unaffected.
+#[test]
+fn failed_rewrites_leave_the_codes_unchanged() {
+    let mut a = SecureArena::new(MIN_ARENA, true).expect("arena");
+    let sl = a.slots().expect("slots");
+    let r = filler(30);
+    let mut live = sl.vault_a;
+    put(&mut live, &serialize(&r));
+    let mut m = Model::with_random(live, sl.vault_b, source(7)).expect("model");
+    let t = table(&m);
+    let big = s(&"v".repeat(4096));
+    assert_eq!(m.set(b"fill 00", b"new", &big), Err(E::Capacity));
+    assert!(
+        table(&m) == t,
+        "a set refused on capacity changed the table"
+    );
+    let imp = Ref::from([(s("imp"), vec![(s("k"), true, big.clone())])]);
+    put(m.scratch(), &serialize(&imp));
+    assert_eq!(m.import(false), Err(E::Capacity));
+    assert!(
+        table(&m) == t,
+        "an import refused on capacity changed the table"
+    );
+    m.set(b"fill 00", b"new", b"v").expect("a small value fits");
+    let after = table(&m);
+    assert_eq!(after[0].2.len(), 2, "the new field has a number");
+    assert!(after[1..] == t[1..] && after[0].0 == t[0].0);
+}
+
+/// Codes at open, the codes of `mv`, `mvfield`, `set` and `import`, the
+/// lookups' errors, and the code and number forms.
+#[test]
+fn codes_at_open_and_lookups() {
+    let r = sample();
+    let mut a = arena();
+    let s2 = a.slots().expect("slots");
+    let mut live = s2.vault_a;
+    put(&mut live, &serialize(&r));
+    let mut m = Model::with_random(live, s2.vault_b, source(1)).expect("model");
+    let t = table(&m);
+    assert_eq!(t.len(), r.len(), "a code for every entry");
+    for ((_, n, fs), (rn, rfs)) in t.iter().zip(&r) {
+        assert!(n == rn && fs.len() == rfs.len(), "a number for every field");
+    }
+    // The same body and seed give the same codes; another seed, others.
+    let mut b = arena();
+    let s3 = b.slots().expect("slots");
+    let mut live = s3.vault_a;
+    put(&mut live, &serialize(&r));
+    let again = Model::with_random(live, s3.vault_b, source(1)).expect("model");
+    assert!(table(&again) == t, "deterministic under a seed");
+    // Unknown code or number.
+    let (c0, ..) = &t[0];
+    let unused = (0..ENTRY_CODES)
+        .filter_map(Code::from_index)
+        .find(|c| t.iter().all(|e| e.0 != *c))
+        .expect("an unused code");
+    assert_eq!(m.by_code(unused).err(), Some(E::NoCode));
+    let none = Num::from_index(99).filter(|n| t[0].2.iter().all(|f| f.0 != *n));
+    if let Some(n) = none {
+        assert_eq!(m.by_number(*c0, n).err(), Some(E::NoNumber));
+    }
+    assert_eq!(
+        m.by_number(unused, Num::from_index(0).expect("00")).err(),
+        Some(E::NoCode)
+    );
+    // A failing operation changes nothing; mv keeps the code.
+    let first = t[0].1.clone();
+    assert_eq!(m.mv(&first, &t[1].1), Err(E::EntryExists));
+    assert!(table(&m) == t);
+    m.mv(&first, b"zzz-last").expect("mv");
+    assert_eq!(m.codes(b"zzz-last").expect("moved").0, *c0);
+    let moved = table(&m);
+    let p = moved
+        .iter()
+        .position(|e| e.1 == b"zzz-last")
+        .expect("moved");
+    assert!(p > 0 && moved[p].0 == *c0, "the code moved with the entry");
+    // Import: existing entries keep their codes, merged ones get fresh
+    // ones and fresh numbers.
+    let before = table(&m);
+    let imp = Ref::from([
+        (
+            s("imported"),
+            vec![(s("a"), true, s("1")), (s("b"), true, s("2"))],
+        ),
+        (s("zzz-last"), vec![]),
+    ]);
+    put(m.scratch(), &serialize(&imp));
+    assert_eq!(m.import(true), Ok(2));
+    let after = table(&m);
+    for (c, n, _) in &before {
+        assert!(
+            after.iter().any(|e| e.0 == *c && e.1 == *n),
+            "an existing code changed"
+        );
+    }
+    let new: Vec<_> = after
+        .iter()
+        .filter(|e| before.iter().all(|b| b.0 != e.0))
+        .collect();
+    assert_eq!(new.len(), 2);
+    assert!(new.iter().any(|e| e.1 == b"imported" && e.2.len() == 2));
+    assert!(
+        new.iter()
+            .any(|e| e.1 == suffixed(b"zzz-last") && e.2.is_empty())
+    );
+    // Forms: the extremes, and either case.
+    assert_eq!(Code::from_index(0).expect("aaa").letters(), *b"aaa");
+    assert_eq!(
+        Code::from_index(ENTRY_CODES - 1).expect("zzz").letters(),
+        *b"zzz"
+    );
+    assert_eq!(Code::from_index(27).expect("abb").letters(), *b"abb");
+    assert_eq!(Code::from_index(ENTRY_CODES), None);
+    assert_eq!(Code::parse(b"AbC"), Code::parse(b"abc"));
+    assert_eq!(Code::parse(b"abc").map(Code::index), Some(28));
+    for bad in [
+        &b""[..],
+        b"ab",
+        b"abcd",
+        b"ab1",
+        b"a c",
+        b"\xc3\xa9b",
+        b"ab.",
+    ] {
+        assert_eq!(Code::parse(bad), None, "{bad:?}");
+    }
+    assert_eq!(Num::from_index(7).expect("07").digits(), *b"07");
+    assert_eq!(Num::from_index(99).expect("99").digits(), *b"99");
+    assert_eq!(Num::from_index(FIELD_NUMBERS), None);
+    assert_eq!(Num::parse(b"42").map(Num::index), Some(42));
+    for bad in [&b""[..], b"1", b"123", b"1a", b" 1", b"\xd9\xa1\xd9\xa2"] {
+        assert_eq!(Num::parse(bad), None, "{bad:?}");
     }
 }

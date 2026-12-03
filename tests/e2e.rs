@@ -11,6 +11,7 @@ mod common;
 
 use common::pty::{Home, Pty, Signal, listing};
 use common::vaults::{Model, unlock_model};
+use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 
@@ -107,6 +108,66 @@ fn seeded() -> Home {
 fn stat(home: &Home) -> (u64, i64, i64, u64) {
     let m = std::fs::metadata(home.vault()).expect("vault metadata");
     (m.ino(), m.mtime(), m.mtime_nsec(), m.size())
+}
+
+/// A session listing line `<code>  <rest>`: the code (three lower-case
+/// letters) and the rest; `None` without a code column.
+fn split_code(line: &str) -> Option<(&str, &str)> {
+    let (code, rest) = (line.get(..3)?, line.get(3..)?.strip_prefix("  ")?);
+    code.bytes()
+        .all(|b| b.is_ascii_lowercase())
+        .then_some((code, rest))
+}
+
+/// A session `show` field line `  <nn>  <key>`: the number and the key.
+fn split_number(line: &str) -> Option<(&str, &str)> {
+    let l = line.strip_prefix("  ")?;
+    let (n, key) = (l.get(..2)?, l.get(2..)?.strip_prefix("  ")?);
+    n.bytes().all(|b| b.is_ascii_digit()).then_some((n, key))
+}
+
+/// Output lines with the session code columns removed (`<code>  <name>`
+/// becomes `<name>`, `  <nn>  <key>` becomes `  <key>`); other lines as
+/// they are.
+fn strip_codes(text: &str) -> String {
+    text.split_inclusive("\r\n")
+        .map(|l| {
+            let (line, end) = l.strip_suffix("\r\n").map_or((l, ""), |x| (x, "\r\n"));
+            match (split_code(line), split_number(line)) {
+                (Some((_, rest)), _) => format!("{rest}{end}"),
+                (_, Some((_, key))) => format!("  {key}{end}"),
+                _ => l.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// `ls` (or `ls <pattern>`) in a session: (code, name) per entry.
+fn listed(p: &mut Pty, line: &str) -> Vec<(String, String)> {
+    output_of(p, line)
+        .split_terminator("\r\n")
+        .map(|l| {
+            let (c, n) = split_code(l).expect("a code column");
+            (c.to_owned(), n.to_owned())
+        })
+        .collect()
+}
+
+/// An entry as `show` prints it in a session: its code and name, and
+/// (number, key) per field.
+type Shown = (String, String, Vec<(String, String)>);
+
+fn shown(p: &mut Pty, line: &str) -> Shown {
+    let out = output_of(p, line);
+    let mut lines = out.split_terminator("\r\n");
+    let (c, n) = split_code(lines.next().expect("the entry line")).expect("a code column");
+    let fields = lines
+        .map(|l| {
+            let (n, k) = split_number(l).expect("a number column");
+            (n.to_owned(), k.to_owned())
+        })
+        .collect();
+    (c.to_owned(), n.to_owned(), fields)
 }
 
 // ------------------------------------------------------------ T-E2E-1
@@ -273,24 +334,25 @@ fn t_e2e_3_ls_and_show_print_no_values() {
     assert!(m[1].0 == "alpha" && m[1].1.iter().map(|f| f.2.as_str()).eq(E2E3));
     assert!(m[0].0 == "Beta mail" && m[0].1[0].2 == long);
     // A new session: everything on its screen was written by `pwv`.
+    // In a session, each line also carries its session code (T-E2E-16).
     let mut p = open(&home);
-    run(&mut p, "ls");
-    assert!(
-        p.saw("ls\r\nBeta mail\r\nalpha\r\npwv> "),
-        "names only, byte order"
-    );
-    run(&mut p, "ls ALP");
-    assert!(p.saw("ls ALP\r\nalpha\r\npwv> "));
-    run(&mut p, "ls nothing-matches");
-    assert!(p.saw("ls nothing-matches\r\npwv> "));
+    let ls = listed(&mut p, "ls");
+    let names: Vec<&str> = ls.iter().map(|e| e.1.as_str()).collect();
+    assert_eq!(names, ["Beta mail", "alpha"], "names only, byte order");
+    let alpha = &ls[1].0;
+    assert_eq!(output_of(&mut p, "ls ALP"), format!("{alpha}  alpha\r\n"));
+    assert_eq!(output_of(&mut p, "ls nothing-matches"), "");
     // `show`: the name, then every key on its own line, and nothing else.
-    run(&mut p, "show alpha");
-    assert!(
-        p.saw("show alpha\r\nalpha\r\n  username\r\n  password\r\n  note\r\npwv> "),
+    let (code, name, fields) = shown(&mut p, "show alpha");
+    assert!(code == *alpha && name == "alpha", "show prints the entry");
+    let keys: Vec<&str> = fields.iter().map(|f| f.1.as_str()).collect();
+    assert_eq!(
+        keys,
+        ["username", "password", "note"],
         "show prints the keys only"
     );
-    run(&mut p, "show \"Beta mail\"");
-    assert!(p.saw("\r\nBeta mail\r\n  password\r\npwv> "));
+    let (_, name, fields) = shown(&mut p, "show \"Beta mail\"");
+    assert!(name == "Beta mail" && fields.len() == 1 && fields[0].1 == "password");
     run(&mut p, "show missing");
     assert!(p.saw("pwv: no such entry"));
     // The raw byte stream: no value, no part of one, no bullet.
@@ -1002,9 +1064,10 @@ fn t_e2e_13_replacing_any_value_always_asks_first() {
         "n"
     ));
     assert!(p.expect(PROMPT));
-    // `unset` keeps its question; `mv` and `mvfield` ask none.
-    p.send("unset site user\n");
-    assert!(p.answer("Remove the field? [y/N] ", "n"));
+    // `unset` asks, naming the stored key and the entry; `mv` and
+    // `mvfield` ask none.
+    p.send("unset site USER\n");
+    assert!(p.answer("Remove \"user\" from \"site\"? [y/N] ", "n"));
     assert!(p.expect(PROMPT));
     run(&mut p, "mvfield site password Passphrase");
     run(&mut p, "mvfield site user Passphrase");
@@ -1080,10 +1143,16 @@ fn t_e2e_13_removed_options_and_copy_without_a_field_are_refused() {
 
 /// What `line` printed in session `p`: the text between its echo and the
 /// next prompt. May hold content: compare it, never print it.
+///
+/// Read from the cursor on, not with [`Pty::between`], which searches the
+/// whole screen from its start: a command typed twice in one session
+/// (`show -c <code>` before and after a change) would otherwise yield the
+/// first run's output again.
 fn output_of(p: &mut Pty, line: &str) -> String {
-    run(p, line);
-    p.between(&format!("{line}\r\n"), PROMPT)
-        .expect("command output")
+    p.send(line);
+    p.send("\n");
+    assert!(p.expect(&format!("{line}\r\n")), "the command's echo");
+    p.upto(PROMPT).expect("command output")
 }
 
 /// What a one-shot `pwv <args>` printed after the master password, and
@@ -1098,6 +1167,47 @@ fn one_shot(home: &Home, args: &[&str]) -> (Vec<u8>, Option<i32>) {
     }
     let code = p.exit_code();
     (p.tail_after("Master password: "), code)
+}
+
+/// Fixed texts whose presence in a one-shot result may be printed: they
+/// name the outcome, never content (rule 9).
+const OUTCOMES: [&str; 6] = [
+    "Copied \"",
+    "(Enter to clear now).\r\n\r\n",
+    "pwv: the clipboard is not available",
+    "pwv: no such",
+    "pwv: missing argument",
+    "internal error",
+];
+
+/// A printable, secret-free description of a one-shot result: its exit
+/// code and which of [`OUTCOMES`] it contains.
+fn outcome(r: &(Vec<u8>, Option<i32>)) -> String {
+    let text = String::from_utf8_lossy(&r.0);
+    let seen: Vec<&str> = OUTCOMES.into_iter().filter(|o| text.contains(o)).collect();
+    format!("exit {:?}, {seen:?}", r.1)
+}
+
+/// One-shot `alias` and `name` give the same result. A copy uses the one
+/// X display that every test of this crate shares in parallel, so a pair
+/// that copies may differ for a reason outside pwv; it is run up to three
+/// times. A real difference between an alias and its command does not
+/// depend on the display and fails every time.
+fn same_one_shot(home: &Home, alias: &[&str], name: &[&str]) {
+    let tries = if name[0] == "copy" { 3 } else { 1 };
+    let mut seen = Vec::new();
+    for _ in 0..tries {
+        let (a, b) = (one_shot(home, alias), one_shot(home, name));
+        assert!(a.1.is_some(), "one-shot `{}` did not exit", alias[0]);
+        if a == b {
+            return;
+        }
+        seen.push(format!("{} / {}", outcome(&a), outcome(&b)));
+    }
+    panic!(
+        "one-shot `{}` differs from `{}`: {seen:?}",
+        alias[0], name[0]
+    );
 }
 
 /// T-E2E-14 (aliases): `cat` behaves exactly as `show`, and `cp` exactly
@@ -1122,9 +1232,9 @@ fn t_e2e_14_cp_and_cat_behave_like_copy_and_show() {
         assert!(a == b, "`{alias} {args}` differs from `{name} {args}`");
         assert!(!a.contains("unknown command"), "`{alias}` is not a command");
     }
-    let shown = output_of(&mut p, "cat site");
+    let out = output_of(&mut p, "cat site");
     assert!(
-        shown == "site\r\n  user\r\n  password\r\n",
+        strip_codes(&out) == "site\r\n  user\r\n  password\r\n",
         "cat prints the keys"
     );
     assert_eq!(p.count("CANARY"), 0, "a value reached the terminal");
@@ -1135,9 +1245,7 @@ fn t_e2e_14_cp_and_cat_behave_like_copy_and_show() {
         (&["cp", "site", "password"], &["copy", "site", "password"]),
         (&["cp", "site", "nofield"], &["copy", "site", "nofield"]),
     ] {
-        let (a, b) = (one_shot(&home, alias), one_shot(&home, name));
-        assert!(a == b, "one-shot `{}` differs from `{}`", alias[0], name[0]);
-        assert!(a.1.is_some(), "one-shot `{}` did not exit", alias[0]);
+        same_one_shot(&home, alias, name);
     }
     // Refused before any prompt, with the same message.
     let mut p = home.spawn(&["cp", "site"]);
@@ -1145,9 +1253,499 @@ fn t_e2e_14_cp_and_cat_behave_like_copy_and_show() {
     assert_eq!(p.exit_code(), Some(1));
     assert!(!p.saw("Master password"));
     let mut p = home.spawn(&["help"]);
-    assert!(p.expect("copy (cp) <name> <field>"));
+    assert!(through_pages(&mut p, "copy (cp) <name> <field>"));
+    assert!(through_pages(&mut p, HELP_END));
     assert_eq!(p.exit_code(), Some(0));
     assert!(p.saw("show (cat) <name>"));
+}
+
+// ------------------------------------------------------------ T-E2E-15
+
+/// The pager's prompt (Section 9.3, "Paging").
+const MORE: &str = "-- more (Enter: next page, q: stop) --";
+/// The end of `help`'s text: its global options line.
+const HELP_END: &str = "--no-color";
+
+/// Waits for `end`, pressing Enter at every pager pause on the way.
+fn through_pages(p: &mut Pty, end: &str) -> bool {
+    loop {
+        match p.expect_any(&[MORE, end]) {
+            Some(0) => p.send("\n"),
+            found => return found.is_some(),
+        }
+    }
+}
+
+/// `text` without the line a `memtest` build writes to standard error,
+/// which is the terminal, when it creates the arena: before any output of
+/// the command (Section 5.8). Other builds never write it, so `text` is
+/// then returned whole.
+fn without_arena_report(text: &str) -> &str {
+    match text.strip_prefix("PWV_MEMTEST arena ") {
+        Some(rest) if cfg!(feature = "memtest") => rest.split_once("\r\n").map_or(text, |r| r.1),
+        _ => text,
+    }
+}
+
+/// `<prefix>01` to `<prefix><n>`.
+fn numbered(prefix: &str, n: usize) -> Vec<String> {
+    (1..=n).map(|i| format!("{prefix}{i:02}")).collect()
+}
+
+/// Each of `names` on a line of its own, as the terminal shows it.
+fn lines(names: &[String]) -> String {
+    names.iter().map(|n| format!("{n}\r\n")).collect()
+}
+
+/// Display rows of `text` on a terminal `cols` wide.
+fn rows(text: &str, cols: usize) -> usize {
+    text.split_terminator("\r\n")
+        .map(|l| l.chars().count().div_ceil(cols).max(1))
+        .sum()
+}
+
+/// A home whose vault holds the entries of `m`, imported in one pipe.
+fn holding(mut m: Model) -> Home {
+    m.sort();
+    let home = Home::new();
+    init(&home);
+    let mut p = import(&home, &body_escapes(&m), &[]);
+    assert!(p.expect(&format!("Imported {} entries", m.len())));
+    assert_eq!(p.exit_code(), Some(0));
+    home
+}
+
+/// [`Pty::upto`], with the session code columns removed.
+fn plain(p: &mut Pty, needle: &str) -> Option<String> {
+    p.upto(needle).map(|t| strip_codes(&t))
+}
+
+/// The REPL on a terminal of `rows` x `cols`, unlocked.
+fn open_sized(home: &Home, rows: u16, cols: u16) -> Pty {
+    let mut p = home.spawn_sized::<&str>(&[], rows, cols);
+    assert!(p.answer("Master password: ", PW), "no password prompt");
+    assert!(p.expect(PROMPT), "no REPL prompt");
+    p
+}
+
+/// T-E2E-15 (a), (b), (c), (f): on 10 rows of 40 columns, pages of nine
+/// display rows; Enter shows the next page, `q` stops; a long name counts
+/// its wrapped rows (with the 5 columns of its code: 105); output that
+/// fits never pauses; a resize applies to the next command. `show` pages
+/// as `ls` does.
+#[test]
+fn t_e2e_15_ls_and_show_page_by_display_rows() {
+    let e = numbered("e", 30);
+    let x = numbered("x", 9);
+    // 100 characters: three rows of 40. Sorts before `x01`.
+    let long = format!("x00{}", "a".repeat(97));
+    let keys = numbered("k", 12);
+    let mut m: Model = e.iter().chain(&x).map(|n| entry(n, "v")).collect();
+    m.push(entry(&long, "v"));
+    m.push((
+        "s".to_owned(),
+        keys.iter()
+            .map(|k| (k.clone(), true, "v".to_owned()))
+            .collect(),
+    ));
+    let home = holding(m);
+    let mut p = open_sized(&home, 10, 40);
+    // (a) 30 entries: 9 + 9 + 9, then the last 3 without a pause.
+    p.send("ls e\n");
+    assert_eq!(
+        plain(&mut p, MORE),
+        Some(format!("ls e\r\n{}", lines(&e[..9])))
+    );
+    p.send("\n");
+    assert_eq!(
+        plain(&mut p, MORE),
+        Some(format!("\r\n{}", lines(&e[9..18])))
+    );
+    p.send("\n");
+    assert_eq!(
+        plain(&mut p, MORE),
+        Some(format!("\r\n{}", lines(&e[18..27])))
+    );
+    p.send("\n");
+    assert_eq!(
+        plain(&mut p, PROMPT),
+        Some(format!("\r\n{}", lines(&e[27..])))
+    );
+    // `q` (also ` Q `) stops at once: the next thing written is the prompt.
+    for answer in ["q", " Q "] {
+        p.send("ls e\n");
+        assert_eq!(
+            plain(&mut p, MORE),
+            Some(format!("ls e\r\n{}", lines(&e[..9])))
+        );
+        p.send(&format!("{answer}\n"));
+        assert_eq!(plain(&mut p, PROMPT), Some(format!("{answer}\r\n")));
+    }
+    // (b) The long name takes three rows: it and six more fill the page.
+    p.send("ls x\n");
+    assert_eq!(
+        plain(&mut p, MORE),
+        Some(format!("ls x\r\n{long}\r\n{}", lines(&x[..6])))
+    );
+    p.send("\n");
+    assert_eq!(
+        plain(&mut p, PROMPT),
+        Some(format!("\r\n{}", lines(&x[6..])))
+    );
+    // (c) Exactly nine rows: no pause.
+    p.send("ls e0\n");
+    assert_eq!(
+        plain(&mut p, PROMPT),
+        Some(format!("ls e0\r\n{}", lines(&e[..9])))
+    );
+    // `show`: the name, then one row per key.
+    let indented: Vec<String> = keys.iter().map(|k| format!("  {k}")).collect();
+    p.send("show s\n");
+    assert_eq!(
+        plain(&mut p, MORE),
+        Some(format!("show s\r\ns\r\n{}", lines(&indented[..8])))
+    );
+    p.send("\n");
+    assert_eq!(
+        plain(&mut p, PROMPT),
+        Some(format!("\r\n{}", lines(&indented[8..])))
+    );
+    // (f) Resized to 20 rows: pages of 19.
+    p.resize(20, 40);
+    p.send("ls e\n");
+    assert_eq!(
+        plain(&mut p, MORE),
+        Some(format!("ls e\r\n{}", lines(&e[..19])))
+    );
+    p.send("\n");
+    assert_eq!(
+        plain(&mut p, PROMPT),
+        Some(format!("\r\n{}", lines(&e[19..])))
+    );
+    quit(p);
+}
+
+/// T-E2E-15 (e), (h): SIGINT at the pause cancels the command; the answer
+/// is read into the `Page` slot, so `Input` still holds the running
+/// command: its pattern keeps filtering after every answer. An answer
+/// that is not UTF-8 is rejected and asked again.
+#[test]
+fn t_e2e_15_sigint_and_rejected_answers_at_the_pause() {
+    let e = numbered("e", 30);
+    let x = numbered("x", 9);
+    let home = holding(e.iter().chain(&x).map(|n| entry(n, "v")).collect());
+    let mut p = open_sized(&home, 10, 40);
+    // (e) Back at the prompt, nothing more listed.
+    p.send("ls e\n");
+    assert!(p.expect(MORE));
+    p.signal(Signal::SIGINT);
+    let rest = plain(&mut p, PROMPT).expect("a prompt after SIGINT");
+    assert!(rest.contains("pwv: cancelled"), "SIGINT at the pause");
+    assert!(!rest.contains("e10"), "listed after SIGINT");
+    // (h) A line of 5,000 characters. The kernel passes a canonical line
+    // of at most 4,095 bytes and the newline, which fill the 4 KiB slot;
+    // should a kernel pass more, the answer is drained and rejected, and
+    // asked again. Either way, none of it is run as a command.
+    p.send("ls e\n");
+    assert!(p.expect(MORE));
+    p.send(&"a".repeat(5000));
+    p.send("\n");
+    let mut page = plain(&mut p, MORE).expect("the second page");
+    if page.contains("pwv: input too long; nothing was used") {
+        p.send("\n");
+        page = plain(&mut p, MORE).expect("the second page");
+    }
+    assert!(page.ends_with(&lines(&e[9..18])), "the second page");
+    // Not UTF-8: the fixed message, and the same pause again.
+    p.send_bytes(b"\xff\n");
+    let again = plain(&mut p, MORE).expect("asked again");
+    assert!(
+        again.ends_with("\r\npwv: input is not valid UTF-8; nothing was used\r\n"),
+        "rejected"
+    );
+    assert!(!again.contains("e19"), "the page moved on");
+    p.send("\n");
+    let page = plain(&mut p, MORE).expect("the third page");
+    assert!(page.ends_with(&lines(&e[18..27])), "the third page");
+    p.send("\n");
+    assert_eq!(
+        plain(&mut p, PROMPT),
+        Some(format!("\r\n{}", lines(&e[27..])))
+    );
+    assert!(!p.saw("  x0"), "the pattern was lost");
+    assert!(!p.saw("unknown command"), "an answer ran as a command");
+    quit(p);
+}
+
+/// T-E2E-15 (g): `help` and `doctor` are paged, one-shot and in a session;
+/// `q` ends a one-shot command with exit code 0, also `doctor` whatever
+/// its checks found. With styling, the prompt is dim and erased once
+/// answered.
+#[test]
+fn t_e2e_15_help_and_doctor_are_paged() {
+    let home = Home::new();
+    let mut p = home.spawn_sized(&["help"], 10, 40);
+    let first = p.upto(MORE).expect("help pauses");
+    let first = without_arena_report(&first);
+    assert!(first.starts_with("  init "), "help starts with init");
+    assert!(rows(first, 40) <= 9, "more than a page before the pause");
+    p.send("q\n");
+    assert_eq!(p.exit_code(), Some(0));
+    assert!(!p.saw(HELP_END), "written after q");
+    // Enter through every page: the whole text, then exit 0.
+    let mut p = home.spawn_sized(&["help"], 10, 40);
+    for c in pwv::cli::COMMANDS.iter().filter(|c| !c.help.is_empty()) {
+        assert!(through_pages(&mut p, c.usage), "help lists every command");
+    }
+    assert!(through_pages(&mut p, HELP_END));
+    assert_eq!(p.exit_code(), Some(0));
+    // With styling: the prompt is dim, and erased once answered (the
+    // line above the cursor, after the echoed Enter). `NO_COLOR` turns
+    // both off.
+    let mut cmd = home.command(&["help"]);
+    cmd.env("TERM", "xterm");
+    let mut p = Pty::spawn_sized(cmd, 10, 40);
+    assert!(p.expect(&format!("\x1b[2m{MORE}\x1b[0m")), "dim prompt");
+    p.send("\n");
+    assert_eq!(
+        p.upto("  ").as_deref(),
+        Some("\r\n\x1b[1A\x1b[2K"),
+        "erased"
+    );
+    p.send("q\n");
+    assert_eq!(p.exit_code(), Some(0));
+    let mut cmd = home.command(&["help"]);
+    cmd.env("TERM", "xterm").env("NO_COLOR", "1");
+    let mut p = Pty::spawn_sized(cmd, 10, 40);
+    assert!(!p.upto(MORE).expect("help pauses").contains('\x1b'));
+    p.send("\n");
+    assert!(!p.upto(MORE).expect("help pauses").contains('\x1b'));
+    p.send("q\n");
+    assert_eq!(p.exit_code(), Some(0));
+    assert!(!p.saw("\x1b"), "styling despite NO_COLOR");
+    // Eight checks on pages of four rows.
+    let mut p = home.spawn_sized(&["doctor"], 5, 40);
+    let first = p.upto(MORE).expect("doctor pauses");
+    assert!(first.contains("Arena lockable"), "the first check");
+    p.send("q\n");
+    assert_eq!(p.exit_code(), Some(0), "q ends doctor successfully");
+    assert!(!p.saw("Clipboard history"), "written after q");
+    // In a session.
+    let home = seeded();
+    let mut p = open_sized(&home, 5, 40);
+    for line in ["help", "doctor"] {
+        p.send(&format!("{line}\n"));
+        assert!(p.expect(MORE), "{line} pauses");
+        p.send("q\n");
+        assert_eq!(p.upto(PROMPT).as_deref(), Some("q\r\n"), "{line}");
+    }
+    quit(p);
+}
+
+// ------------------------------------------------------- T-E2E-16, -17
+
+/// The fixed message for a malformed selector.
+const BAD: &str = "pwv: expected a code such as abc, or abc.12 for a field";
+
+/// A code of `ls` that no entry has: every code differs from them.
+fn unused_code(ls: &[(String, String)]) -> String {
+    let all = (b'a'..=b'z').flat_map(|a| (b'a'..=b'z').map(move |b| [a, b, b'q']));
+    let free = all.map(|c| String::from_utf8(c.to_vec()).expect("ascii"));
+    free.into_iter()
+        .find(|c| ls.iter().all(|e| e.0 != *c))
+        .expect("a free code")
+}
+
+/// T-E2E-16: in a session, `ls` and `show` print codes; `show -c`,
+/// `reveal -c`, `set -c` (both forms), `unset -c`, `mv -c` (the code is
+/// kept and stays valid), `mvfield -c` (the number is kept), and `rm -c`
+/// (the exact name is still required; afterwards the code is unknown).
+/// Codes in upper case are accepted. A malformed selector gives the fixed
+/// message without echoing it; unknown codes and numbers their own.
+/// `show abc` addresses the entry named `abc`; `show -- -c` the entry
+/// named `-c`. (`copy -c`: `tests/clip.rs`, on X11.)
+#[test]
+fn t_e2e_16_codes_select_entries_and_fields_in_a_session() {
+    let home = seeded();
+    let mut p = open(&home);
+    add(&mut p, "abc", &[("key", "CANARY-e2e16-abc")]);
+    let added = p
+        .between("Added \"abc\" as ", ".\r\n")
+        .expect("add names the code");
+    add(&mut p, "-- -c", &[]);
+    let ls = listed(&mut p, "ls");
+    let names: Vec<&str> = ls.iter().map(|e| e.1.as_str()).collect();
+    assert_eq!(names, ["-c", "abc", "site"]);
+    assert_eq!(ls[1].0, added, "the code `add` printed");
+    let codes: BTreeSet<&str> = ls.iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(codes.len(), 3, "distinct codes");
+    let (abc, site) = (ls[1].0.clone(), ls[2].0.clone());
+    // `show -c`, in either case, prints what `show <name>` prints.
+    let by_name = output_of(&mut p, "show site");
+    assert_eq!(output_of(&mut p, &format!("show -c {site}")), by_name);
+    let upper = site.to_uppercase();
+    assert_eq!(output_of(&mut p, &format!("cat -c {upper}")), by_name);
+    let (code, name, fields) = shown(&mut p, "show site");
+    assert!(code == site && name == "site");
+    let keys: Vec<&str> = fields.iter().map(|f| f.1.as_str()).collect();
+    assert_eq!(keys, ["user", "password"]);
+    assert_ne!(fields[0].0, fields[1].0, "distinct numbers");
+    let (user, pw) = (fields[0].0.clone(), fields[1].0.clone());
+    // Without `-c`, `abc` and `-c` are names.
+    assert_eq!(shown(&mut p, "show abc").1, "abc");
+    assert_eq!(shown(&mut p, "show -- -c").1, "-c");
+    // `reveal -c <code>.<nn>`.
+    p.send(&format!("reveal -c {site}.{pw}\n"));
+    assert!(p.expect("CANARY-e2e-pw-1"), "the value");
+    assert!(p.answer("Press Enter to clear the screen. ", ""));
+    assert!(p.expect(PROMPT));
+    // `set -c <code>.<nn>` replaces, asking with the stored key and name;
+    // `set -c <code> <field>` creates, or replaces a key in any case.
+    p.send(&format!("set -c {site}.{user}\n"));
+    assert!(p.answer("Replace the value of \"user\" in \"site\"? [y/N] ", "y"));
+    hidden(&mut p, "bob");
+    assert!(p.expect(PROMPT));
+    p.send(&format!("set -c {site} note\n"));
+    hidden(&mut p, "n1");
+    assert!(p.expect(PROMPT));
+    p.send(&format!("set -c {} PASSWORD\n", site.to_uppercase()));
+    assert!(p.answer("Replace the value of \"password\" in \"site\"? [y/N] ", "n"));
+    assert!(p.expect(PROMPT));
+    let (_, _, fields) = shown(&mut p, &format!("show -c {site}"));
+    let keys: Vec<&str> = fields.iter().map(|f| f.1.as_str()).collect();
+    assert_eq!(keys, ["user", "password", "note"]);
+    assert!(fields[0].0 == user && fields[1].0 == pw, "numbers kept");
+    let note = fields[2].0.clone();
+    assert!(note != user && note != pw, "a fresh number");
+    // `mvfield -c` keeps the number.
+    run(&mut p, &format!("mvfield -c {site}.{user} login"));
+    let (_, _, fields) = shown(&mut p, &format!("show -c {site}"));
+    assert_eq!(
+        (fields[0].0.as_str(), fields[0].1.as_str()),
+        (user.as_str(), "login")
+    );
+    // `unset -c` asks, naming the stored key and the entry; the number is
+    // then unknown.
+    p.send(&format!("unset -c {site}.{note}\n"));
+    assert!(p.answer("Remove \"note\" from \"site\"? [y/N] ", "y"));
+    assert!(p.expect(PROMPT));
+    let out = output_of(&mut p, &format!("reveal -c {site}.{note}"));
+    assert!(out.contains("pwv: that entry has no field with that number"));
+    // `mv -c` keeps the code, which still selects the entry.
+    run(&mut p, &format!("mv -c {site} \"web site\""));
+    let (code, name, _) = shown(&mut p, &format!("show -c {site}"));
+    assert!(code == site && name == "web site", "mv kept the code");
+    // `rm -c` still asks for the exact name; then the code is unknown.
+    p.send(&format!("rm -c {abc}\n"));
+    assert!(p.answer("Type the entry name to confirm deletion: ", "ABC"));
+    assert!(p.expect("the name does not match; nothing was deleted"));
+    assert!(p.expect(PROMPT));
+    p.send(&format!("rm -c {abc}\n"));
+    assert!(p.answer("Type the entry name to confirm deletion: ", "abc"));
+    assert!(p.expect(PROMPT));
+    let out = output_of(&mut p, &format!("show -c {abc}"));
+    assert!(out.contains("pwv: no entry has that code in this session"));
+    // Selectors of the wrong form, and unknown codes. The message never
+    // echoes the token.
+    let free = unused_code(&ls);
+    for (line, want, token) in [
+        ("show -c zz9".to_owned(), BAD, "zz9"),
+        ("show -c abcd".to_owned(), BAD, "abcd"),
+        (format!("show -c {site}.{pw}"), BAD, ""),
+        (format!("copy -c {site}"), BAD, ""),
+        (format!("reveal -c {site}.1"), BAD, ""),
+        (format!("unset -c {site}"), BAD, ""),
+        (format!("mvfield -c {site} x"), BAD, ""),
+        (format!("rm -c {site}.{pw}"), BAD, ""),
+        (
+            format!("set -c {site}.{pw} extra"),
+            "pwv: too many arguments",
+            "",
+        ),
+        (
+            format!("show -c {free}"),
+            "pwv: no entry has that code in this session",
+            "",
+        ),
+        (
+            format!("copy -c {free}.{pw}"),
+            "pwv: no entry has that code in this session",
+            "",
+        ),
+        (
+            format!("mv -c {free} x"),
+            "pwv: no entry has that code in this session",
+            "",
+        ),
+        (
+            format!("reveal -c {site}.{note}"),
+            "pwv: that entry has no field with that number",
+            "",
+        ),
+    ] {
+        let out = output_of(&mut p, &line);
+        assert!(out.starts_with(want), "{line}: {want}");
+        if !token.is_empty() {
+            assert!(!out.contains(token), "{line}: the token was echoed");
+        }
+    }
+    // `help` names the `-c` forms.
+    p.send("help\n");
+    assert!(through_pages(&mut p, "show (cat) -c <code>"));
+    assert!(through_pages(&mut p, "copy (cp) -c <code>.<nn>"));
+    assert!(through_pages(&mut p, PROMPT));
+    quit(p);
+    let m = model(&home, PW);
+    let names: Vec<&str> = m.iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(names, ["-c", "web site"]);
+    let f = &m[1].1;
+    assert_eq!(f.len(), 2);
+    assert!(f[0].0 == "login" && f[0].2 == "bob" && f[1].0 == "password");
+    assert_eq!(f[1].2, "CANARY-e2e-pw-1", "the declined replacement");
+}
+
+/// T-E2E-17: one-shot, `-c` is refused with exit code 1 and the fixed
+/// message before any password prompt, for every command that has it;
+/// one-shot `ls` and `show` print no code columns. A `-c` after `--` is a
+/// name, so it is not refused.
+#[test]
+fn t_e2e_17_codes_are_session_only() {
+    let home = seeded();
+    for args in [
+        &["show", "-c", "abc"][..],
+        &["cat", "-c", "abc"],
+        &["show", "abc", "-c"],
+        &["copy", "-c", "abc.01"],
+        &["cp", "-c", "abc.01"],
+        &["reveal", "-c", "abc.01"],
+        &["set", "-c", "abc", "k"],
+        &["set", "-c", "abc.01", "--gen"],
+        &["unset", "-c", "abc.01"],
+        &["mv", "-c", "abc", "x"],
+        &["mvfield", "-c", "abc.01", "x"],
+        &["rm", "-c", "abc"],
+        &["show", "-c", "not a code"],
+    ] {
+        let mut p = home.spawn(args);
+        let msg = "pwv: codes exist only inside a session: run pwv, then the command";
+        assert!(p.expect(msg), "{}", args.join(" "));
+        assert_eq!(p.exit_code(), Some(1), "{}", args.join(" "));
+        assert!(!p.saw("Master password"), "{}: asked", args.join(" "));
+    }
+    let (out, code) = one_shot(&home, &["ls"]);
+    let out = String::from_utf8_lossy(&out).into_owned();
+    assert_eq!(code, Some(0));
+    assert!(out.ends_with("\r\nsite\r\n"), "one-shot ls: names only");
+    let (out, code) = one_shot(&home, &["show", "site"]);
+    let out = String::from_utf8_lossy(&out).into_owned();
+    assert_eq!(code, Some(0));
+    assert!(
+        out.ends_with("\r\nsite\r\n  user\r\n  password\r\n"),
+        "one-shot show"
+    );
+    let (out, code) = one_shot(&home, &["show", "--", "-c"]);
+    assert_eq!(code, Some(1));
+    assert!(String::from_utf8_lossy(&out).contains("pwv: no such entry"));
 }
 
 // ---------------------------------------- T-CRY-2, T-STORE-5, T-STORE-9
@@ -1269,7 +1867,9 @@ fn t_store_9_read_only_commands_never_write() {
         "doctor",
         "help",
     ] {
-        run(&mut p, line);
+        p.send(line);
+        p.send("\n");
+        assert!(through_pages(&mut p, PROMPT), "no prompt after {line}");
     }
     p.send("reveal site password\n");
     assert!(p.answer("Press Enter to clear the screen. ", ""));
@@ -1302,8 +1902,9 @@ fn one_shot_commands_and_help() {
     let home = seeded();
     let mut p = home.spawn(&["help"]);
     for c in pwv::cli::COMMANDS.iter().filter(|c| !c.help.is_empty()) {
-        assert!(p.expect(c.usage), "help lists every command");
+        assert!(through_pages(&mut p, c.usage), "help lists every command");
     }
+    assert!(through_pages(&mut p, HELP_END));
     assert_eq!(p.exit_code(), Some(0));
     assert!(!p.saw("Master password"), "help needs no vault");
     let mut p = home.spawn(&["show", "site"]);

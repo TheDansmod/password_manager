@@ -1,5 +1,6 @@
 //! Command grammar, REPL loop, idle timeout, confirmation prompts, rendering
-//! of entries, `doctor` (spec Sections 6.5, 8.4, 8.5, 9, 11, 12.2).
+//! of entries, the pager, `doctor` (spec Sections 6.5, 8.4, 8.5, 9, 11,
+//! 12.2).
 //!
 //! Secret contract: every typed line is read into an arena slot and
 //! tokenized there in place; command arguments are byte ranges into that
@@ -46,7 +47,10 @@ pub fn exit_code(e: vault::Error) -> i32 {
         | vault::Error::EntryExists
         | vault::Error::FieldExists
         | vault::Error::NoEntry
-        | vault::Error::NoField => EXIT_USER,
+        | vault::Error::NoField
+        | vault::Error::NoCode
+        | vault::Error::NoNumber
+        | vault::Error::CodesExhausted => EXIT_USER,
         vault::Error::Crypto(C::Kdf | C::KdfUnlocked) => EXIT_ENV,
         vault::Error::Crypto(C::Random | C::Length) => EXIT_INTERNAL,
     }
@@ -219,7 +223,44 @@ pub struct CommandSpec {
     pub flags: &'static [(&'static str, bool)],
     /// Whether it needs the unlocked vault.
     pub vault: bool,
+    /// Its `-c` form, if it has one (Section 9.3, "Session codes").
+    pub codes: Option<CodeForm>,
     run: Handler,
+}
+
+/// The `-c` form of a command: the first positional argument is then a
+/// selector, `<code>` or `<code>.<nn>`.
+pub struct CodeForm {
+    /// Least and greatest number of positional arguments with `-c`.
+    pub arity: (usize, usize),
+    /// Argument synopsis for the help text.
+    pub usage: &'static str,
+}
+
+impl CommandSpec {
+    const fn with_codes(self, arity: (usize, usize), usage: &'static str) -> CommandSpec {
+        CommandSpec {
+            codes: Some(CodeForm { arity, usage }),
+            ..self
+        }
+    }
+}
+
+/// A selector of the wrong form (never echoes it).
+pub const BAD_SELECTOR: &str = "expected a code such as abc, or abc.12 for a field";
+/// `-c` in a one-shot command (codes are assigned at each unlock).
+pub const SESSION_ONLY: &str = "codes exist only inside a session: run pwv, then the command";
+
+/// Parses a `-c` selector: an entry code (three ASCII letters, either
+/// case), then optionally `.` and a field number (exactly two digits).
+#[must_use]
+pub fn parse_selector(text: &[u8]) -> Option<(vault::Code, Option<vault::Num>)> {
+    let (code, num) = match text.split_at_checked(3)? {
+        (code, []) => (code, None),
+        (code, [b'.', digits @ ..]) => (code, Some(vault::Num::parse(digits)?)),
+        _ => return None,
+    };
+    Some((vault::Code::parse(code)?, num))
 }
 
 /// Most options one command accepts.
@@ -232,9 +273,17 @@ pub struct Cmd {
     pub spec: &'static CommandSpec,
     pos: Args,
     opts: [Option<Span>; MAX_FLAGS],
+    coded: bool,
 }
 
 impl Cmd {
+    /// Whether `-c` was given: the first positional argument is then a
+    /// selector.
+    #[must_use]
+    pub fn coded(&self) -> bool {
+        self.coded
+    }
+
     /// Positional argument `i`.
     #[must_use]
     pub fn arg<'b>(&self, buf: &'b [u8], i: usize) -> Option<&'b [u8]> {
@@ -261,13 +310,16 @@ impl Cmd {
 }
 
 /// Parses tokenized arguments against the command table: the command name
-/// or alias, then options (`--name [value]`) and positional arguments in
-/// any order. A bare `--` ends the options, so that a name starting with
-/// `--` can be addressed.
+/// or alias, then options (`--name [value]`, and `-c` for the commands
+/// that have it) and positional arguments in any order. A bare `--` ends
+/// the options, so that a name starting with `--`, or the name `-c`, can
+/// be addressed. Any other token, `-c` included for the other commands, is
+/// a positional argument.
 ///
 /// # Errors
 /// A fixed message: unknown command or option, a missing option value, an
-/// option given twice, or the wrong number of arguments.
+/// option given twice, or the wrong number of arguments (with `-c`, the
+/// numbers of its form).
 pub fn parse_command(buf: &[u8], args: &Args) -> Result<Cmd, &'static str> {
     let name = args.get(buf, 0).ok_or("no command given")?;
     let spec = COMMANDS
@@ -278,12 +330,22 @@ pub fn parse_command(buf: &[u8], args: &Args) -> Result<Cmd, &'static str> {
         spec,
         pos: Args::default(),
         opts: [None; MAX_FLAGS],
+        coded: false,
     };
+    let most = spec
+        .codes
+        .as_ref()
+        .map_or(spec.arity.1, |f| f.arity.1.max(spec.arity.1));
     let (mut i, mut options) = (1, true);
     while let (Some(span), Some(a)) = (args.span(i), args.get(buf, i)) {
         i += 1;
         if options && a == b"--" {
             options = false;
+        } else if options && a == b"-c" && spec.codes.is_some() {
+            if cmd.coded {
+                return Err("an option was given twice");
+            }
+            cmd.coded = true;
         } else if options && a.starts_with(b"--") {
             let k = spec.flags.iter().position(|f| f.0.as_bytes() == a);
             let k = k.ok_or("unknown option for this command")?;
@@ -301,13 +363,20 @@ pub fn parse_command(buf: &[u8], args: &Args) -> Result<Cmd, &'static str> {
             if slot.replace(value).is_some() {
                 return Err("an option was given twice");
             }
-        } else if cmd.pos.len() < spec.arity.1 {
+        } else if cmd.pos.len() < most {
             cmd.pos.push(span)?;
         } else {
             return Err("too many arguments");
         }
     }
-    if cmd.pos.len() < spec.arity.0 {
+    let (least, greatest) = match &spec.codes {
+        Some(f) if cmd.coded => f.arity,
+        _ => spec.arity,
+    };
+    if cmd.pos.len() > greatest {
+        return Err("too many arguments");
+    }
+    if cmd.pos.len() < least {
         return Err("missing argument");
     }
     Ok(cmd)
@@ -877,6 +946,7 @@ struct Session<'a> {
     new_dek: SecretSlot<'a>,
     r#gen: SecretSlot<'a>,
     clip_slot: SecretSlot<'a>,
+    page: SecretSlot<'a>,
     /// The two vault halves until a vault is opened or created.
     halves: Option<(SecretSlot<'a>, SecretSlot<'a>)>,
     vault: Option<Vault<'a>>,
@@ -908,6 +978,126 @@ fn field<'e>(e: &EntryRef<'e>, key: &[u8]) -> Option<FieldRef<'e>> {
     e.fields.clone().find(|f| f.key.eq_ignore_ascii_case(key))
 }
 
+/// Waits until a line can be read from the terminal: the single `poll`
+/// loop of every prompt and of the pager (Section 11.1). It clears the
+/// clipboard at its deadline and goes on waiting, and ends the session
+/// `idle` seconds after the call.
+fn await_line(
+    term: &term::Term,
+    clip: &mut clip::Clip,
+    clip_slot: &mut SecretSlot<'_>,
+    clip_deadline: &mut Option<Instant>,
+    idle: u64,
+) -> Result<(), Fail> {
+    let end = Instant::now() + Duration::from_secs(idle);
+    loop {
+        let now = Instant::now();
+        if clip_deadline.is_some_and(|d| d <= now) {
+            clip.clear_if_unchanged(clip_slot);
+            *clip_deadline = None;
+        }
+        if end <= now {
+            return Err(leave(0, &format!("\nLocked after {idle} s without input.")));
+        }
+        let next = clip_deadline.map_or(end, |d| d.min(end));
+        if term.wait(Some(next.saturating_duration_since(now)))? {
+            return Ok(());
+        }
+    }
+}
+
+/// The pager's prompt (Section 9.3, "Paging").
+const MORE: &[u8] = b"-- more (Enter: next page, q: stop) --";
+
+/// Paged output of one command (Section 9.3, "Paging"). Each line is
+/// counted just before it is written; no line is stored. On a full page it
+/// asks, through [`await_line`], and reads the answer into the `Page`
+/// slot, never `Input`, which holds the running command's arguments.
+struct Pager<'s, 'a> {
+    term: &'s term::Term,
+    clip: &'s mut clip::Clip,
+    clip_slot: &'s mut SecretSlot<'a>,
+    clip_deadline: &'s mut Option<Instant>,
+    page: &'s mut SecretSlot<'a>,
+    idle: u64,
+    rows: term::Pages,
+}
+
+impl Pager<'_, '_> {
+    /// Called before a line of `width` columns: `Ok(true)` to write it;
+    /// `Ok(false)` if the user stopped the output (`q`), after which the
+    /// command writes nothing more and succeeds.
+    fn line(&mut self, width: usize) -> Result<bool, Fail> {
+        if !self.rows.add(width) {
+            return Ok(true);
+        }
+        loop {
+            self.term.style(2);
+            self.term.write(MORE);
+            self.term.style(0);
+            await_line(
+                self.term,
+                self.clip,
+                self.clip_slot,
+                self.clip_deadline,
+                self.idle,
+            )?;
+            let read = self.term.read_line(self.page);
+            let stop = matches!(self.page.expose().trim_ascii(), b"q" | b"Q");
+            self.page.clear();
+            match read {
+                Ok(()) => {
+                    self.term.erase_line_above();
+                    return Ok(!stop);
+                }
+                // Drained, or not UTF-8: nothing was used. Ask again.
+                Err(e @ (term::Error::TooLong | term::Error::Utf8)) => {
+                    self.term.write(b"pwv: ");
+                    self.term.write(e.message().as_bytes());
+                    self.term.write(b"\n");
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Writes the line `text` (fixed program text) unless the user stopped
+    /// the output; `Ok(false)` if they did.
+    fn text(&mut self, text: &str) -> Result<bool, Fail> {
+        let go = self.line(term::width(text.as_bytes()))?;
+        if go {
+            self.term.write(text.as_bytes());
+            self.term.write(b"\n");
+        }
+        Ok(go)
+    }
+}
+
+impl<'a> Session<'a> {
+    /// A pager at the terminal's current size (queried per command, so a
+    /// resize between commands applies), with the open vault, if any, the
+    /// command line (`Input`), and the entry name in `Pw1` borrowed
+    /// alongside.
+    fn pager(&mut self) -> (Pager<'_, 'a>, Option<&Vault<'a>>, &[u8], &[u8]) {
+        let rows = term::Pages::new(self.term.size());
+        let pager = Pager {
+            term: &self.term,
+            clip: &mut self.clip,
+            clip_slot: &mut self.clip_slot,
+            clip_deadline: &mut self.clip_deadline,
+            page: &mut self.page,
+            idle: self.opts.idle,
+            rows,
+        };
+        (
+            pager,
+            self.vault.as_ref(),
+            self.input.expose(),
+            self.pw1.expose(),
+        )
+    }
+}
+
 impl Session<'_> {
     fn say(&self, text: &str) {
         self.term.write(text.as_bytes());
@@ -925,9 +1115,8 @@ impl Session<'_> {
         self.clip_deadline = None;
     }
 
-    /// Writes `text`, then reads one line into slot `to`. The single
-    /// `poll` loop: it enforces the idle and clipboard deadlines while
-    /// waiting (Section 11.1).
+    /// Writes `text`, then waits for a line ([`await_line`]) and reads it
+    /// into slot `to`.
     fn prompt(&mut self, text: &str, to: To, hidden: bool) -> Result<(), Fail> {
         // Echo goes off before the prompt appears, so nothing typed in
         // answer to it is ever echoed.
@@ -937,22 +1126,13 @@ impl Session<'_> {
             None
         };
         self.say(text);
-        let idle = Instant::now() + Duration::from_secs(self.opts.idle);
-        loop {
-            let now = Instant::now();
-            if self.clip_deadline.is_some_and(|d| d <= now) {
-                self.clip.clear_if_unchanged(&mut self.clip_slot);
-                self.clip_deadline = None;
-            }
-            if idle <= now {
-                let secs = self.opts.idle;
-                return Err(leave(0, &format!("\nLocked after {secs} s without input.")));
-            }
-            let next = self.clip_deadline.map_or(idle, |d| d.min(idle));
-            if self.term.wait(Some(next.saturating_duration_since(now)))? {
-                break;
-            }
-        }
+        await_line(
+            &self.term,
+            &mut self.clip,
+            &mut self.clip_slot,
+            &mut self.clip_deadline,
+            self.opts.idle,
+        )?;
         let out = match to {
             To::Input => &mut self.input,
             To::Pw1 => &mut self.pw1,
@@ -1178,6 +1358,7 @@ impl Session<'_> {
             &mut self.r#gen,
             &mut self.kek,
             &mut self.new_dek,
+            &mut self.page,
         ] {
             slot.clear();
         }
@@ -1189,6 +1370,11 @@ impl Session<'_> {
     /// Parses and runs the command in `Input`, unlocking first if needed.
     fn exec(&mut self, args: &Args) -> Result<(), Fail> {
         let cmd = parse_command(self.input.expose(), args).map_err(user)?;
+        // A one-shot command unlocks the vault afresh, with new codes: a
+        // code from an earlier invocation would select a random entry.
+        if cmd.coded() && self.one_shot {
+            return Err(user(SESSION_ONLY));
+        }
         if cmd.spec.vault && self.vault.is_none() {
             self.unlock().map_err(|f| leave(f.code, &f.msg))?;
             sys::scrub_stack();
@@ -1245,45 +1431,136 @@ impl Session<'_> {
 
 // ---- Commands (Section 9.2). Each handler is one row of `COMMANDS`.
 
+/// What a command addresses: an entry, a field, or (`set`) an entry and
+/// either a field number or a key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Entry,
+    Field,
+    EntryOrField,
+}
+
+/// Copies what `cmd` addresses into `Pw1` (the entry name) and, for a
+/// field, `Pw2` (the key): the first one or two positional arguments, or
+/// with `-c` the entry and field the selector's code and number select in
+/// the model (Section 9.3, "Session codes"). Every command then works by
+/// name and key from those slots, as without `-c`. Returns the index of
+/// the next positional argument.
+fn target(ses: &mut Session<'_>, cmd: &Cmd, part: Part) -> Result<usize, Fail> {
+    let buf = ses.input.expose();
+    let first = cmd.arg(buf, 0).unwrap_or_default();
+    if !cmd.coded() {
+        park(&mut ses.pw1, first)?;
+        if part == Part::Entry {
+            return Ok(1);
+        }
+        park(&mut ses.pw2, cmd.arg(buf, 1).unwrap_or_default())?;
+        return Ok(2);
+    }
+    let (code, num) = parse_selector(first).ok_or_else(|| user(BAD_SELECTOR))?;
+    let model = &ses.vault.as_ref().ok_or_else(no_vault)?.model;
+    match (part, num) {
+        (Part::Entry, None) => {
+            park(&mut ses.pw1, model.by_code(code)?.name)?;
+            Ok(1)
+        }
+        (Part::Field | Part::EntryOrField, Some(n)) => {
+            if part == Part::EntryOrField && cmd.arg(buf, 1).is_some() {
+                return Err(user("too many arguments"));
+            }
+            let (e, f) = model.by_number(code, n)?;
+            park(&mut ses.pw1, e.name)?;
+            park(&mut ses.pw2, f.key)?;
+            Ok(1)
+        }
+        (Part::EntryOrField, None) => {
+            let key = cmd.arg(buf, 1).ok_or_else(|| user(BAD_SELECTOR))?;
+            park(&mut ses.pw1, model.by_code(code)?.name)?;
+            park(&mut ses.pw2, key)?;
+            Ok(2)
+        }
+        (Part::Entry, Some(_)) | (Part::Field, None) => Err(user(BAD_SELECTOR)),
+    }
+}
+
+/// Writes a code or number column (dim, when styling is enabled) and the
+/// two spaces after it.
+fn column(term: &term::Term, text: &[u8]) {
+    term.style(2);
+    term.write(text);
+    term.style(0);
+    term.write(b"  ");
+}
+
+// Paged commands write names and keys straight from the model, line by
+// line; the pager only counts their width (Invariant M). In a session,
+// `ls` and `show` also print the session codes; one-shot, they print none
+// (each unlock assigns new codes).
+
 fn cmd_ls(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
-    let pattern = cmd.arg(ses.input.expose(), 0).unwrap_or_default();
-    let v = ses.vault.as_ref().ok_or_else(no_vault)?;
-    for e in v.model.entries().filter(|e| contains_ci(e.name, pattern)) {
-        ses.term.style(1);
-        ses.term.write_sanitized(e.name);
-        ses.term.style(0);
-        ses.term.write(b"\n");
+    let codes = !ses.one_shot;
+    let (mut out, v, buf, _) = ses.pager();
+    let pattern = cmd.arg(buf, 0).unwrap_or_default();
+    let v = v.ok_or_else(no_vault)?;
+    for (code, e) in v
+        .model
+        .coded()
+        .filter(|(_, e)| contains_ci(e.name, pattern))
+    {
+        let width = term::width(e.name) + if codes { 5 } else { 0 };
+        if !out.line(width)? {
+            break;
+        }
+        if codes {
+            column(out.term, &code.letters());
+        }
+        out.term.style(1);
+        out.term.write_sanitized(e.name);
+        out.term.style(0);
+        out.term.write(b"\n");
     }
     Ok(())
 }
 
 fn cmd_show(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
-    let name = cmd.arg(ses.input.expose(), 0).unwrap_or_default();
-    let v = ses.vault.as_ref().ok_or_else(no_vault)?;
-    let e = v.model.get(name).ok_or(vault::Error::NoEntry)?;
-    ses.term.style(1);
-    ses.term.write_sanitized(e.name);
-    ses.term.style(0);
-    ses.term.write(b"\n");
+    target(ses, cmd, Part::Entry)?;
+    let codes = !ses.one_shot;
+    let (mut out, v, _, name) = ses.pager();
+    let model = &v.ok_or_else(no_vault)?.model;
+    let e = model.get(name).ok_or(vault::Error::NoEntry)?;
+    let (code, nums) = model.codes(name).ok_or(vault::Error::NoEntry)?;
+    let col = if codes { 5 } else { 0 };
+    if !out.line(col + term::width(e.name))? {
+        return Ok(());
+    }
+    if codes {
+        column(out.term, &code.letters());
+    }
+    out.term.style(1);
+    out.term.write_sanitized(e.name);
+    out.term.style(0);
+    out.term.write(b"\n");
     // Keys only: no part of any value is ever shown here (G7); `reveal`
     // is the only command that prints a stored value.
-    for f in e.fields {
-        ses.term.write(b"  ");
-        ses.term.write_sanitized(f.key);
-        ses.term.write(b"\n");
+    for (f, num) in e.fields.zip(nums) {
+        if !out.line(2 + col + term::width(f.key))? {
+            break;
+        }
+        out.term.write(b"  ");
+        if codes {
+            column(out.term, &num.digits());
+        }
+        out.term.write_sanitized(f.key);
+        out.term.write(b"\n");
     }
     Ok(())
 }
 
 fn cmd_reveal(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
-    let buf = ses.input.expose();
-    let (name, key) = (
-        cmd.arg(buf, 0).unwrap_or_default(),
-        cmd.arg(buf, 1).unwrap_or_default(),
-    );
+    target(ses, cmd, Part::Field)?;
     let v = ses.vault.as_ref().ok_or_else(no_vault)?;
-    let e = v.model.get(name).ok_or(vault::Error::NoEntry)?;
-    let f = field(&e, key).ok_or(vault::Error::NoField)?;
+    let e = v.model.get(ses.pw1.expose()).ok_or(vault::Error::NoEntry)?;
+    let f = field(&e, ses.pw2.expose()).ok_or(vault::Error::NoField)?;
     ses.term.write_sanitized(f.value);
     let read = ses.prompt("\nPress Enter to clear the screen. ", To::Input, false);
     ses.term.clear_screen();
@@ -1291,14 +1568,10 @@ fn cmd_reveal(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
 }
 
 fn cmd_copy(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
-    let buf = ses.input.expose();
+    target(ses, cmd, Part::Field)?;
     let v = ses.vault.as_ref().ok_or_else(no_vault)?;
-    let e = v
-        .model
-        .get(cmd.arg(buf, 0).unwrap_or_default())
-        .ok_or(vault::Error::NoEntry)?;
-    let key = cmd.arg(buf, 1).unwrap_or_default();
-    let f = field(&e, key).ok_or(vault::Error::NoField)?;
+    let e = v.model.get(ses.pw1.expose()).ok_or(vault::Error::NoEntry)?;
+    let f = field(&e, ses.pw2.expose()).ok_or(vault::Error::NoField)?;
     ses.clip.copy(f.value, &mut ses.clip_slot)?;
     // `Copied "<key>" of "<name>". `: the stored key and the name, from
     // the model, each in its own write; never formatted on the heap
@@ -1387,21 +1660,33 @@ fn cmd_add(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
         }
     };
     if done.is_err() {
-        // Cancelled: remove the entry again. Nothing was saved, and the
-        // canonical form is unique, so memory equals disk again.
+        // Cancelled: remove the entry again (its code is retired). Nothing
+        // was saved, and the canonical form is unique, so memory equals
+        // disk again.
         if let Some(v) = ses.vault.as_mut() {
             v.model.scratch().clear();
             let _ = v.model.rm(ses.pw1.expose());
         }
         return done;
     }
-    ses.save()
+    ses.save()?;
+    // `Added "<name>" as <code>.`, the name from the model; one-shot
+    // codes are meaningless, so none is printed.
+    if !ses.one_shot {
+        let v = ses.vault.as_ref().ok_or_else(no_vault)?;
+        let e = v.model.get(ses.pw1.expose()).ok_or(vault::Error::NoEntry)?;
+        let (code, _) = v.model.codes(e.name).ok_or(vault::Error::NoEntry)?;
+        ses.term.write(b"Added \"");
+        ses.term.write_sanitized(e.name);
+        ses.term.write(b"\" as ");
+        ses.term.write(&code.letters());
+        ses.term.write(b".\n");
+    }
+    Ok(())
 }
 
 fn cmd_set(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
-    let buf = ses.input.expose();
-    park(&mut ses.pw1, cmd.arg(buf, 0).unwrap_or_default())?;
-    park(&mut ses.pw2, cmd.arg(buf, 1).unwrap_or_default())?;
+    target(ses, cmd, Part::EntryOrField)?;
     let generated = cmd.has("--gen");
     let gen_options = cmd.spec.flags.iter().take(6).any(|f| cmd.has(f.0));
     if gen_options && !generated {
@@ -1436,44 +1721,40 @@ fn cmd_set(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
 }
 
 fn cmd_unset(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
-    let buf = ses.input.expose();
-    park(&mut ses.pw1, cmd.arg(buf, 0).unwrap_or_default())?;
-    park(&mut ses.pw2, cmd.arg(buf, 1).unwrap_or_default())?;
+    target(ses, cmd, Part::Field)?;
     let v = ses.vault.as_ref().ok_or_else(no_vault)?;
     let e = v.model.get(ses.pw1.expose()).ok_or(vault::Error::NoEntry)?;
-    field(&e, ses.pw2.expose()).ok_or(vault::Error::NoField)?;
-    ses.confirm("Remove the field? [y/N] ")?;
+    let f = field(&e, ses.pw2.expose()).ok_or(vault::Error::NoField)?;
+    // `Remove "<key>" from "<name>"? [y/N] `: the stored key and the name,
+    // written from the model, never formatted on the heap (Invariant M).
+    ses.term.write(b"Remove \"");
+    ses.term.write_sanitized(f.key);
+    ses.term.write(b"\" from \"");
+    ses.term.write_sanitized(e.name);
+    ses.confirm("\"? [y/N] ")?;
     let v = ses.vault.as_mut().ok_or_else(no_vault)?;
     v.model.unset(ses.pw1.expose(), ses.pw2.expose())?;
     ses.save()
 }
 
 fn cmd_mv(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
-    let buf = ses.input.expose();
+    let next = target(ses, cmd, Part::Entry)?;
+    let new = cmd.arg(ses.input.expose(), next).unwrap_or_default();
     let v = ses.vault.as_mut().ok_or_else(no_vault)?;
-    v.model.mv(
-        cmd.arg(buf, 0).unwrap_or_default(),
-        cmd.arg(buf, 1).unwrap_or_default(),
-    )?;
+    v.model.mv(ses.pw1.expose(), new)?;
     ses.save()
 }
 
 fn cmd_mvfield(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
-    let buf = ses.input.expose();
+    let next = target(ses, cmd, Part::Field)?;
+    let new = cmd.arg(ses.input.expose(), next).unwrap_or_default();
     let v = ses.vault.as_mut().ok_or_else(no_vault)?;
-    v.model.mvfield(
-        cmd.arg(buf, 0).unwrap_or_default(),
-        cmd.arg(buf, 1).unwrap_or_default(),
-        cmd.arg(buf, 2).unwrap_or_default(),
-    )?;
+    v.model.mvfield(ses.pw1.expose(), ses.pw2.expose(), new)?;
     ses.save()
 }
 
 fn cmd_rm(ses: &mut Session<'_>, cmd: &Cmd) -> Result<(), Fail> {
-    park(
-        &mut ses.pw1,
-        cmd.arg(ses.input.expose(), 0).unwrap_or_default(),
-    )?;
+    target(ses, cmd, Part::Entry)?;
     let v = ses.vault.as_ref().ok_or_else(no_vault)?;
     v.model.get(ses.pw1.expose()).ok_or(vault::Error::NoEntry)?;
     ses.prompt(
@@ -1700,15 +1981,18 @@ fn cmd_doctor(ses: &mut Session<'_>, _: &Cmd) -> Result<(), Fail> {
         vault,
         desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
     };
-    let mut failed = 0;
-    for (status, name, remedy) in doctor_report(&facts) {
+    let report = doctor_report(&facts);
+    let failed = report.iter().filter(|r| r.0 == Status::Fail).count();
+    let (mut out, ..) = ses.pager();
+    for (status, name, remedy) in report {
         let line = match status {
-            Status::Pass => format!("[pass] {name}\n"),
-            Status::Warn => format!("[warn] {name}: {remedy}\n"),
-            Status::Fail => format!("[FAIL] {name}: {remedy}\n"),
+            Status::Pass => format!("[pass] {name}"),
+            Status::Warn => format!("[warn] {name}: {remedy}"),
+            Status::Fail => format!("[FAIL] {name}: {remedy}"),
         };
-        failed += usize::from(status == Status::Fail);
-        ses.say(&line);
+        if !out.text(&line)? {
+            return Ok(()); // stopped by the user: success (Section 9.3)
+        }
     }
     if failed == 0 {
         Ok(())
@@ -1720,16 +2004,26 @@ fn cmd_doctor(ses: &mut Session<'_>, _: &Cmd) -> Result<(), Fail> {
     }
 }
 
-#[allow(clippy::unnecessary_wraps, reason = "the handler signature")]
 fn cmd_help(ses: &mut Session<'_>, _: &Cmd) -> Result<(), Fail> {
+    let (mut out, ..) = ses.pager();
     for cmd in COMMANDS.iter().filter(|cmd| !cmd.help.is_empty()) {
-        ses.say(&format!("  {}\n      {}\n", cmd.usage, cmd.help));
+        let coded = cmd.codes.as_ref().map(|f| format!("  {}", f.usage));
+        let lines = [
+            Some(format!("  {}", cmd.usage)),
+            coded,
+            Some(format!("      {}", cmd.help)),
+        ];
+        for line in lines.iter().flatten() {
+            if !out.text(line)? {
+                return Ok(());
+            }
+        }
     }
-    ses.say(
+    out.text(
         "Global options: --vault <path>, --idle-timeout <s>, --clip-timeout <s>, \
          --arena-size <KiB>, --allow-unlocked-memory, --require-locked-kdf, \
-         --allow-foreign-fs, --no-color\n",
-    );
+         --allow-foreign-fs, --no-color",
+    )?;
     Ok(())
 }
 
@@ -1803,6 +2097,7 @@ const fn row(
         arity,
         flags,
         vault,
+        codes: None,
         run,
     }
 }
@@ -1814,15 +2109,23 @@ const fn row(
 pub const COMMANDS: &[CommandSpec] = &[
     row(&["init"], "init [--kdf-memory MiB] [--kdf-time t] [--accept-weak-password]", "create a vault", (0, 0), KEY_FLAGS, false, cmd_init),
     row(&["ls"], "ls [pattern]", "list entry names", (0, 1), &[], true, cmd_ls),
-    row(&["show", "cat"], "show (cat) <name>", "list an entry's field keys; values are never shown", (1, 1), &[], true, cmd_show),
-    row(&["reveal"], "reveal <name> <field>", "print one value, then clear the screen", (2, 2), &[], true, cmd_reveal),
-    row(&["copy", "cp"], "copy (cp) <name> <field>", "copy a value to the clipboard, with expiry", (2, 2), &[], true, cmd_copy),
+    row(&["show", "cat"], "show (cat) <name>", "list an entry's field keys; values are never shown", (1, 1), &[], true, cmd_show)
+        .with_codes((1, 1), "show (cat) -c <code>"),
+    row(&["reveal"], "reveal <name> <field>", "print one value, then clear the screen", (2, 2), &[], true, cmd_reveal)
+        .with_codes((1, 1), "reveal -c <code>.<nn>"),
+    row(&["copy", "cp"], "copy (cp) <name> <field>", "copy a value to the clipboard, with expiry", (2, 2), &[], true, cmd_copy)
+        .with_codes((1, 1), "copy (cp) -c <code>.<nn>"),
     row(&["add"], "add <name>", "create an entry, field by field; values hidden, twice", (1, 1), &[], true, cmd_add),
-    row(&["set"], "set <name> <field> [--gen [options]]", "create or replace a field; replacing asks first", (2, 2), SET_FLAGS, true, cmd_set),
-    row(&["unset"], "unset <name> <field>", "remove a field", (2, 2), &[], true, cmd_unset),
-    row(&["mv"], "mv <old> <new>", "rename an entry", (2, 2), &[], true, cmd_mv),
-    row(&["mvfield"], "mvfield <name> <old> <new>", "rename a field", (3, 3), &[], true, cmd_mvfield),
-    row(&["rm"], "rm <name>", "delete an entry", (1, 1), &[], true, cmd_rm),
+    row(&["set"], "set <name> <field> [--gen [options]]", "create or replace a field; replacing asks first", (2, 2), SET_FLAGS, true, cmd_set)
+        .with_codes((1, 2), "set -c <code>.<nn> [--gen [options]], or set -c <code> <field> [--gen [options]]"),
+    row(&["unset"], "unset <name> <field>", "remove a field", (2, 2), &[], true, cmd_unset)
+        .with_codes((1, 1), "unset -c <code>.<nn>"),
+    row(&["mv"], "mv <old> <new>", "rename an entry; it keeps its code", (2, 2), &[], true, cmd_mv)
+        .with_codes((2, 2), "mv -c <code> <new>"),
+    row(&["mvfield"], "mvfield <name> <old> <new>", "rename a field; it keeps its number", (3, 3), &[], true, cmd_mvfield)
+        .with_codes((2, 2), "mvfield -c <code>.<nn> <new>"),
+    row(&["rm"], "rm <name>", "delete an entry", (1, 1), &[], true, cmd_rm)
+        .with_codes((1, 1), "rm -c <code>"),
     row(&["gen"], "gen [--len L] [--classes luds] [--symbols S] [--no-ambiguous] [--words k] [--sep c] [--show]", "generate and copy a password or passphrase", (0, 0), GEN_FLAGS, false, cmd_gen),
     row(&["passwd"], "passwd [--kdf-memory MiB] [--kdf-time t] [--accept-weak-password] [--purge-backups]", "change the master password; --purge-backups deletes the backups, which the old one opens", (0, 0), PASSWD_FLAGS, true, cmd_passwd),
     row(&["import"], "import --from-stdin [--on-conflict abort|suffix]", "merge a canonical body from a pipe", (0, 0), &[("--from-stdin", false), ("--on-conflict", true)], false, cmd_import),
@@ -1938,6 +2241,7 @@ fn session(
         new_dek: slots.new_dek,
         r#gen: slots.r#gen,
         clip_slot: slots.clip,
+        page: slots.page,
         halves: Some((slots.vault_a, slots.vault_b)),
         vault: None,
         clip_deadline: None,
