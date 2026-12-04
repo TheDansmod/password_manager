@@ -76,7 +76,7 @@ CI only (they need tools a typical development machine lacks):
 | --- | --- | --- |
 | `ci.yml` | every pull request (a new push cancels the PR's older run) and every push to `main` | every job except the nightly ones; branches without a pull request get no CI (open a draft PR) |
 | `ci.yml` | nightly (04:17 UTC) and "Run workflow" | every job, including Miri, ASan, LazyFS, aarch64, branch coverage, long fuzzing, performance |
-| `mutants.yml` | weekly (Saturday 01:23 UTC) and "Run workflow" | T-MUT-1: 13 jobs, one per module shard; surviving mutants must be justified in `docs/EXCEPTIONS.md` |
+| `mutants.yml` | weekly (Saturday 01:23 UTC) and "Run workflow" | T-MUT-1: 17 jobs, one per module shard; surviving mutants must be justified in `docs/EXCEPTIONS.md` |
 | `ci.yml`, job `ci-ok` | every run, last | passes only if every other job passed or was skipped (nightly-only jobs on pushes and pull requests); the one status check branch protection requires |
 | `release.yml` | pushing a `v*` tag | `gate` (the commit is on `main`, has a green full `ci.yml` run, and a green `mutants.yml` run tested the same `src/` and `tests/`), then `release-build.yml`, then `publish`: a draft GitHub release with the attested files, checked byte for byte, then published (immutable) and verified as a user would |
 | `release-build.yml` | only when `release.yml` calls it | checks the tag against `Cargo.toml`'s version, builds twice (T-REPRO-1), checks T-ENG-7 and hardening, attests the files, keeps them as the artefact `pwv-release-<tag>` |

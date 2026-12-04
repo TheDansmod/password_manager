@@ -205,24 +205,39 @@ impl Pty {
         true
     }
 
-    fn find(&self, needle: &str) -> Option<usize> {
+    /// The first `needle` that starts at or after `from`.
+    fn find_from(&self, from: usize, needle: &str) -> Option<usize> {
         let n = needle.as_bytes();
-        self.screen[self.cursor..]
+        self.screen[from..]
             .windows(n.len())
             .position(|w| w == n)
-            .map(|p| self.cursor + p)
+            .map(|p| from + p)
+    }
+
+    /// Where the next search for needles of at most `longest` bytes must
+    /// start, after one found none on the screen so far: a match can only
+    /// start in the last `longest - 1` bytes or in what arrives later.
+    /// Searching only from there keeps a wait linear in the output; from
+    /// the cursor every time, it was quadratic, and a child that writes
+    /// without end (the flood test, under ASan on a loaded runner) could
+    /// outlast `PATIENCE` before `SCREEN_CAP` was reached (2026-12-04).
+    fn rescan_from(&self, longest: usize) -> usize {
+        let keep = longest.saturating_sub(1);
+        self.screen.len().saturating_sub(keep).max(self.cursor)
     }
 
     /// Waits until `needle` appears after everything consumed so far, and
     /// consumes through it. False on timeout or exit.
     pub fn expect(&mut self, needle: &str) -> bool {
         let deadline = Instant::now() + PATIENCE;
+        let mut from = self.cursor;
         loop {
             let open = self.pump();
-            if let Some(p) = self.find(needle) {
+            if let Some(p) = self.find_from(from, needle) {
                 self.cursor = p + needle.len();
                 return true;
             }
+            from = self.rescan_from(needle.len());
             if !open || Instant::now() > deadline {
                 return false;
             }
@@ -246,17 +261,20 @@ impl Pty {
     /// timeout or exit.
     pub fn expect_any(&mut self, needles: &[&str]) -> Option<usize> {
         let deadline = Instant::now() + PATIENCE;
+        let longest = needles.iter().map(|n| n.len()).max().unwrap_or(0);
+        let mut from = self.cursor;
         loop {
             let open = self.pump();
             let found = needles
                 .iter()
                 .enumerate()
-                .filter_map(|(i, n)| self.find(n).map(|p| (p, i, n.len())))
+                .filter_map(|(i, n)| self.find_from(from, n).map(|p| (p, i, n.len())))
                 .min();
             if let Some((p, i, len)) = found {
                 self.cursor = p + len;
                 return Some(i);
             }
+            from = self.rescan_from(longest);
             if !open || Instant::now() > deadline {
                 return None;
             }

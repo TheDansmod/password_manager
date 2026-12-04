@@ -17,6 +17,16 @@
 # (scripts/mutants_check.py). Timeouts in pass 3 count as caught: the
 # mutant made the suite hang, which a run notices.
 #
+# Test timeouts: cargo-mutants' default is 5x the pass's unmutated
+# baseline, which let one hanging `vault` mutant cost about 2.5 h over the
+# three passes (45 min in pass 1 alone; `vault 1/4` was cancelled at the
+# 350 min cap, 2026-12-04). Passes 1 and 2 use 2x: a timeout there is not
+# a verdict, only a reason to re-run the mutant in the next pass, so a
+# slow runner costs time, never a result. Pass 3, where a timeout counts
+# as caught, uses 3x, so a mutant must at least triple the suite's time
+# to be caught by timing out. The baseline is measured in the same job,
+# on the same runner, as the mutants.
+#
 # Usage: sh scripts/mutants.sh MODULE K/N OUT
 set -eu
 
@@ -62,7 +72,7 @@ done
 # arguments, so the test binaries' `--skip` needs a second `--` (the first
 # mutants run failed with "cargo test: unexpected argument '--skip'").
 # shellcheck disable=SC2086
-run $common --shard "$shard" --cargo-test-arg=--lib $fast_args -o "$out/fast" \
+run $common --shard "$shard" --timeout-multiplier 2 --cargo-test-arg=--lib $fast_args -o "$out/fast" \
   -- -- --skip t_store_3_kill_loop --skip t_store_8_kill_loop_with_power_loss
 survivors "$out/fast" > "$out/fast-survivors.txt"
 echo "pass 1: $(wc -l < "$out/fast-survivors.txt") survivors"
@@ -102,8 +112,8 @@ full() { # full PASS_NAME INPUT_LIST [cargo-mutants args...]
   fi
   echo "$name: $(wc -l < "$out/$name-survivors.txt") survivors"
 }
-full full-default "$out/fast-survivors.txt"
-full full-memtest-testkdf "$out/full-default-survivors.txt" --features memtest,testkdf
+full full-default "$out/fast-survivors.txt" --timeout-multiplier 2
+full full-memtest-testkdf "$out/full-default-survivors.txt" --timeout-multiplier 3 --features memtest,testkdf
 cp "$out/full-memtest-testkdf-survivors.txt" "$out/survivors.txt"
 echo "survivors after the full suite:"
 cat "$out/survivors.txt"

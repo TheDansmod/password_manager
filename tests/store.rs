@@ -114,8 +114,20 @@ fn highest_fd() -> i32 {
 
 /// Runs `cmd` to completion with spawns serialised (see [`FORK`]).
 fn output(cmd: &mut std::process::Command) -> std::process::Output {
+    timed_output(cmd).0
+}
+
+/// [`output`], and how long the child took from spawn to exit. The clock
+/// starts once the write lock is held: the wait for it (another test's
+/// open, or its whole child run under [`output`], such as
+/// `store_fsize_child`'s KDF and save) is not the child's time. Counting
+/// it once made T-STORE-4's second process "take" 110 ms in the coverage
+/// job (2026-12-04).
+fn timed_output(cmd: &mut std::process::Command) -> (std::process::Output, Duration) {
     let _g = FORK.write().unwrap_or_else(PoisonError::into_inner);
-    cmd.output().unwrap()
+    let t0 = Instant::now();
+    let out = cmd.output().unwrap();
+    (out, t0.elapsed())
 }
 
 // ------------------------------------------------------------- fixtures
@@ -930,9 +942,7 @@ fn t_store_4_second_process_refused() {
     for _ in 0..5 {
         let mut second = spawn_child("store_4_child", &env);
         second.stdout(Stdio::null()).stderr(Stdio::piped());
-        let t0 = Instant::now();
-        let out = output(&mut second);
-        let took = t0.elapsed();
+        let (out, took) = timed_output(&mut second);
         let msg = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(cli::EXIT_ENV), "{msg}");
         assert!(msg.contains("in use"), "{msg}");
