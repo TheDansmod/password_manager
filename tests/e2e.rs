@@ -2136,5 +2136,11 @@ fn doctor_reports_every_check_and_exits_0_or_1() {
 fn harness_stops_a_child_that_floods_the_terminal() {
     let mut p = Pty::spawn(common::shell_command("exec yes"));
     // Never appears; `expect` must end by the cap, not by its deadline.
-    let _ = p.expect("pwv> ");
+    // `yes` fills the cap in about a second, but a loaded runner under
+    // ASan once took longer than `PATIENCE` (2026-12-04), so the wait is
+    // repeated: three deadlines in all. A closed terminal (the child
+    // gone) ends each wait at once, and the test then fails as it should.
+    for _ in 0..3 {
+        let _ = p.expect("pwv> ");
+    }
 }

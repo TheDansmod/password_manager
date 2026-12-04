@@ -9,6 +9,11 @@
 # Kept apart from ci.yml so its weekly schedule cannot trigger the nightly
 # jobs. Shards are sized from a local trial (about 40 s per mutant for
 # `crypto` on 16 cores, 2026-11-17); provisional cap 350 until measured.
+# `vault` has 8 shards (4 until 2026-12-04, when `vault 1/4`, 58 mutants,
+# hit the 350 min cap): its own tests take about 9 min per mutant
+# (unmutated baseline 62 s build + 543 s test), so a shard of about 29
+# mutants needs at most about 4.6 h even if no mutant fails a test early.
+# Per-pass test timeouts are set in scripts/mutants.sh.
 name: mutants
 
 on:
@@ -45,10 +50,14 @@ jobs:
           - { module: store, shard: "0/3" }
           - { module: store, shard: "1/3" }
           - { module: store, shard: "2/3" }
-          - { module: vault, shard: "0/4" }
-          - { module: vault, shard: "1/4" }
-          - { module: vault, shard: "2/4" }
-          - { module: vault, shard: "3/4" }
+          - { module: vault, shard: "0/8" }
+          - { module: vault, shard: "1/8" }
+          - { module: vault, shard: "2/8" }
+          - { module: vault, shard: "3/8" }
+          - { module: vault, shard: "4/8" }
+          - { module: vault, shard: "5/8" }
+          - { module: vault, shard: "6/8" }
+          - { module: vault, shard: "7/8" }
     name: mutants (${{ matrix.module }} ${{ matrix.shard }})
     steps:
       - uses: actions/checkout@v5
