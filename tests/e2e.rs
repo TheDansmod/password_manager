@@ -1156,15 +1156,18 @@ fn output_of(p: &mut Pty, line: &str) -> String {
 }
 
 /// What a one-shot `pwv <args>` printed after the master password, and
-/// its exit code. A copy that is waiting for Enter gets it.
+/// its exit code. Run without a display, so a copy fails cleanly
+/// ("the clipboard is not available", exit 4) instead of using the one X
+/// display that every test of this crate shares in parallel: two one-shot
+/// copies that both succeeded still differed in all three runs of
+/// T-E2E-14 in the `coverage (memtest)` job (2026-12-05), while the
+/// runs without a display passed. A successful one-shot copy and its
+/// message are tested in tests/clip.rs, which takes turns on the display.
 fn one_shot(home: &Home, args: &[&str]) -> (Vec<u8>, Option<i32>) {
-    let mut p = home.spawn(args);
+    let mut cmd = home.command(args);
+    cmd.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+    let mut p = Pty::spawn(cmd);
     assert!(p.answer("Master password: ", PW));
-    // With a clipboard, a one-shot copy waits for Enter; without one, it
-    // exits at once, and `expect` returns false when the process ends.
-    if (args[0] == "copy" || args[0] == "cp") && p.expect("(Enter to clear now).") {
-        p.send("\n");
-    }
     let code = p.exit_code();
     (p.tail_after("Master password: "), code)
 }
@@ -1188,25 +1191,18 @@ fn outcome(r: &(Vec<u8>, Option<i32>)) -> String {
     format!("exit {:?}, {seen:?}", r.1)
 }
 
-/// One-shot `alias` and `name` give the same result. A copy uses the one
-/// X display that every test of this crate shares in parallel, so a pair
-/// that copies may differ for a reason outside pwv; it is run up to three
-/// times. A real difference between an alias and its command does not
-/// depend on the display and fails every time.
+/// One-shot `alias` and `name` give the same result ([`one_shot`]: no
+/// display, so nothing outside pwv can make them differ).
 fn same_one_shot(home: &Home, alias: &[&str], name: &[&str]) {
-    let tries = if name[0] == "copy" { 3 } else { 1 };
-    let mut seen = Vec::new();
-    for _ in 0..tries {
-        let (a, b) = (one_shot(home, alias), one_shot(home, name));
-        assert!(a.1.is_some(), "one-shot `{}` did not exit", alias[0]);
-        if a == b {
-            return;
-        }
-        seen.push(format!("{} / {}", outcome(&a), outcome(&b)));
-    }
-    panic!(
-        "one-shot `{}` differs from `{}`: {seen:?}",
-        alias[0], name[0]
+    let (a, b) = (one_shot(home, alias), one_shot(home, name));
+    assert!(a.1.is_some(), "one-shot `{}` did not exit", alias[0]);
+    assert!(
+        a == b,
+        "one-shot `{}` differs from `{}`: {} / {}",
+        alias[0],
+        name[0],
+        outcome(&a),
+        outcome(&b)
     );
 }
 
